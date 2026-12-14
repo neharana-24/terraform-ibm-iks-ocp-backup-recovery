@@ -502,11 +502,19 @@ module "backup_recover_protect_iks" {
           name                        = kubernetes_namespace_v1.test_namespaces["excl"].metadata[0].name
           backup_only_pvc             = false
           fail_backup_on_hook_failure = false
-          exclude_pvcs = [
-            {
-              name = kubernetes_persistent_volume_claim_v1.test_pvcs["analytics-tmp"].metadata[0].name
-            }
-          ]
+          excluded_resources          = ["configmaps"]
+          # Exclude ephemeral PVCs by label via per-object exclude_params
+          # (exclude_pvcs.{id,name} is Computed-only in ibm provider; tracked in
+          # https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7163).
+          exclude_params = {
+            label_combination_method = "AND"
+            label_vector = [
+              {
+                key   = "data-class"
+                value = "ephemeral"
+              }
+            ]
+          }
         }
       ]
     }

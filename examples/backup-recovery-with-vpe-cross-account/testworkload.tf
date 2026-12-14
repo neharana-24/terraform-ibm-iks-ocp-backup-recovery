@@ -6,7 +6,7 @@
 #   - app  (var.workload_namespace): advanced label-filtered backup (Asia/Kolkata,
 #                                     include_params/exclude_params, included_resources)
 #   - pvc  (<prefix>-pvc-ns):        PVC-only backup with include_pvcs
-#   - excl (<prefix>-excl-ns):       full namespace backup with exclude_pvcs
+#   - excl (<prefix>-excl-ns):       full namespace backup with per-object exclude_params and excluded_resources
 #
 # All PVC names are prefixed with var.prefix to stay globally unique when
 # multiple clusters share the same BRS instance.
