@@ -273,8 +273,7 @@ module "backup_recover_protect_ocp" {
   use_private_cluster_endpoint = var.private_only
   kube_type                    = "openshift"
   ibmcloud_api_key             = var.ibmcloud_api_key
-  # enable_auto_protect is set to false to avoid issues when running terraform pipelines; in production set to true.
-  enable_auto_protect = false
+  enable_auto_protect          = true
   # Disable automatic tag addition to prevent drift with the ocp_base module
   add_cluster_tags = false
 

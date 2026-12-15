@@ -1510,6 +1510,8 @@ resource "terraform_data" "delete_auto_protect_pg" {
     tenant              = var.brs_tenant_id
     protection_group_id = try(ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].auto_protect_config[0].protection_group_id, "")
     brs_endpoint        = local.backup_recovery_instance_url
+    source_id           = try(tostring(ibm_backup_recovery_source_registration.source_registration[0].source_id), "")
+    policy_id           = try(var.resolved_policy_ids[var.auto_protect_policy_name], "")
     api_key             = sensitive(var.ibmcloud_api_key)
   }
 
@@ -1519,7 +1521,7 @@ resource "terraform_data" "delete_auto_protect_pg" {
 
   provisioner "local-exec" {
     when        = destroy
-    command     = "${path.module}/scripts/delete_auto_protect_pg.sh '${self.input.region}' '${self.input.tenant}' '${self.input.protection_group_id}' '${self.input.brs_endpoint}'"
+    command     = "${path.module}/scripts/delete_auto_protect_pg.sh '${self.input.region}' '${self.input.tenant}' '${self.input.protection_group_id}' '${self.input.brs_endpoint}' '${try(self.input.source_id, "")}' '${try(self.input.policy_id, "")}'"
     interpreter = ["/bin/bash", "-c"]
     environment = {
       IBMCLOUD_API_KEY = self.triggers_replace.api_key # pragma: allowlist secret
