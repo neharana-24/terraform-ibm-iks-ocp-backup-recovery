@@ -33,9 +33,11 @@ var excludeDirs = []string{".terraform", ".docs", ".github", ".git", ".idea", "c
 
 var includeFiletypes = []string{".tf", ".yaml", ".py", ".tpl", ".md", ".sh"}
 
-// Current supported regions — keep this list >= number of parallel tests (8)
+// Current supported regions — keep this list >= number of parallel tests (9)
 // to minimise same-region collisions, which slow down IKS cluster provisioning
 // and can push total wall-clock time over the GitHub Actions job limit.
+// Note: ca-mon is excluded because eu-de Schematics runners consistently time
+// out reaching ca-mon.private.iaas.cloud.ibm.com:443.
 var validRegions = []string{
 	"eu-de",
 	"br-sao",
@@ -45,7 +47,6 @@ var validRegions = []string{
 	"eu-gb",
 	"ca-tor",
 	"au-syd",
-	"ca-mon",
 	"jp-tok",
 	"eu-es",
 }
