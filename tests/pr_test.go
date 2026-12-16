@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gruntwork-io/terratest/modules/files"
 	"github.com/gruntwork-io/terratest/modules/logger"
@@ -125,10 +126,20 @@ func setupTerraform(t *testing.T, prefix, realTerraformDir string, extraVars ...
 		// This is the same as setting the -upgrade=true flag with terraform.
 		Upgrade: true,
 	})
+	// Retry transient ROKS OAuth / cluster config endpoint timeouts that can occur
+	// immediately after ibm_container_vpc_cluster finishes provisioning.
+	existingTerraformOptions.RetryableTerraformErrors[".*Error downloading the cluster config.*i/o timeout.*"] = "Transient ROKS OAuth endpoint timeout after cluster creation"
+	existingTerraformOptions.MaxRetries = 3
+	existingTerraformOptions.TimeBetweenRetries = 30 * time.Second
 
 	terraform.InitContext(t, context.Background(), existingTerraformOptions)
 	terraform.WorkspaceSelectOrNewContext(t, context.Background(), existingTerraformOptions, prefix)
 	_, err = terraform.InitAndApplyContextE(t, context.Background(), existingTerraformOptions)
+	if err != nil {
+		// Clean up any partially provisioned cluster/VPC/COS before aborting,
+		// since callers register defer cleanupTerraform only after setupTerraform returns.
+		cleanupTerraform(t, existingTerraformOptions, prefix)
+	}
 	require.NoError(t, err, "Init and Apply of temp existing resource failed")
 
 	return existingTerraformOptions
