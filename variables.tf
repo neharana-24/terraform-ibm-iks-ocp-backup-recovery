@@ -682,6 +682,7 @@ variable "registration_images" {
     data_mover                  = optional(string)
     velero                      = optional(string)
     velero_aws_plugin           = optional(string)
+    velero_kubevirt_plugin      = optional(string)
     velero_openshift_plugin     = optional(string)
     cohesity_dataprotect_plugin = optional(string)
     init_container              = optional(string)

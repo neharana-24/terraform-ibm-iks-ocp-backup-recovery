@@ -879,6 +879,7 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 				"cohesity_dataprotect_plugin": "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13",
 				"velero":                      "icr.io/ext/brs/oadp-velero:1.6.0",
 				"velero_aws_plugin":           "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0",
+				"velero_kubevirt_plugin":      "icr.io/ext/brs/oadp-velero-kubevirt-plugin:1.6.0",
 				"velero_openshift_plugin":     "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0",
 			},
 		},

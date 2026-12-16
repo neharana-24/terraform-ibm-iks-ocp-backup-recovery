@@ -796,6 +796,7 @@ resource "ibm_backup_recovery_source_registration" "source_registration" {
     init_container_image_location              = try(var.registration_images.init_container, null)
     velero_aws_plugin_image_location           = try(var.registration_images.velero_aws_plugin, null)
     velero_image_location                      = try(var.registration_images.velero, null)
+    velero_kubevirt_plugin_image_location      = try(var.registration_images.velero_kubevirt_plugin, null)
     velero_openshift_plugin_image_location     = try(var.registration_images.velero_openshift_plugin, null)
   }
 

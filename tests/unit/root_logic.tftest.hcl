@@ -786,6 +786,7 @@ run "custom_registration_images_and_dsc_chart_uri" {
       cohesity_dataprotect_plugin = "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13"
       velero                      = "icr.io/ext/brs/oadp-velero:1.6.0"
       velero_aws_plugin           = "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0"
+      velero_kubevirt_plugin      = "icr.io/ext/brs/oadp-velero-kubevirt-plugin:1.6.0"
       velero_openshift_plugin     = "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0"
     }
   }
@@ -810,9 +811,10 @@ run "custom_registration_images_and_dsc_chart_uri" {
       ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].cohesity_dataprotect_plugin_image_location == "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13" &&
       ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_image_location == "icr.io/ext/brs/oadp-velero:1.6.0" &&
       ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_aws_plugin_image_location == "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0" &&
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_kubevirt_plugin_image_location == "icr.io/ext/brs/oadp-velero-kubevirt-plugin:1.6.0" &&
       ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_openshift_plugin_image_location == "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0"
     )
-    error_message = "Expected all 5 registration_images overrides to map onto source_registration.kubernetes_params."
+    error_message = "Expected all 6 registration_images overrides to map onto source_registration.kubernetes_params."
   }
 }
 
