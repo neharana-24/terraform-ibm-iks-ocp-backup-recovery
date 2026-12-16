@@ -221,13 +221,13 @@ check_and_cancel() {
 
     local local_task_id run_status
     local_task_id=$(echo "$backup_data" | jq -r --arg id "$run_id" \
-      '.runs[] | select(.id == $id) | .localBackupInfo.localTaskId // empty')
+      '(.runs // [])[] | select(.id == $id) | .localBackupInfo.localTaskId // empty')
     run_status=$(echo "$backup_data" | jq -r --arg id "$run_id" \
-      '.runs[] | select(.id == $id) | .status // empty')
+      '(.runs // [])[] | select(.id == $id) | .status // empty')
 
     local archival_task_ids
     archival_task_ids=$(echo "$archival_data" | jq -r --arg id "$run_id" '
-      [ .runs[] | select(.id == $id) |
+      [ (.runs // [])[] | select(.id == $id) |
         (.archivalInfo.archivalTargetResults // [])[] |
         select(
           .archivalTaskId != null and .archivalTaskId != "" and
@@ -239,7 +239,7 @@ check_and_cancel() {
 
     local a_statuses
     a_statuses=$(echo "$archival_data" | jq -r --arg id "$run_id" '
-      [ .runs[] | select(.id == $id) |
+      [ (.runs // [])[] | select(.id == $id) |
         (.archivalInfo.archivalTargetResults // [])[] |
         select(.archivalTaskId != null and .archivalTaskId != "") |
         "\(.archivalTaskId)=\(.status // "unknown")"

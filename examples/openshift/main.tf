@@ -271,9 +271,13 @@ module "backup_recover_protect_ocp" {
   cluster_resource_group_id    = module.resource_group.resource_group_id
   cluster_config_endpoint_type = var.cluster_config_endpoint_type
   use_private_cluster_endpoint = var.private_only
-  kube_type                    = "openshift"
-  ibmcloud_api_key             = var.ibmcloud_api_key
-  enable_auto_protect          = true
+  # In private_only mode (Outbound Traffic Protection enabled), ocp_base and
+  # test_workloads already verify worker + CSI readiness; avoid blocking 90m on
+  # non-essential web console operator status keeping the cluster in "warning".
+  wait_till           = var.private_only ? "OneWorkerNodeReady" : "Normal"
+  kube_type           = "openshift"
+  ibmcloud_api_key    = var.ibmcloud_api_key
+  enable_auto_protect = true
   # Disable automatic tag addition to prevent drift with the ocp_base module
   add_cluster_tags = false
 
