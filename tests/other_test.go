@@ -2,15 +2,28 @@
 package test
 
 import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/gruntwork-io/terratest/modules/random"
+	"github.com/gruntwork-io/terratest/modules/terraform"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/terraform-ibm-modules/ibmcloud-terratest-wrapper/common"
+	"github.com/terraform-ibm-modules/ibmcloud-terratest-wrapper/testhelper"
+	"github.com/terraform-ibm-modules/ibmcloud-terratest-wrapper/testschematic"
 )
 
 // Ensure every example directory has a corresponding test
 const ocpClassicExampleDir = "examples/openshift"
 const iksClassicExampleDir = "examples/kubernetes"
+const crossAccountVPEExampleDir = "examples/backup-recovery-with-vpe-cross-account"
 
 func TestRunIKSClassicExample(t *testing.T) {
 	t.Parallel()
@@ -56,4 +69,1416 @@ func TestRunOCPClassicExample(t *testing.T) {
 	output, err := options.RunTestConsistency()
 	assert.Nil(t, err, "This should not have errored")
 	assert.NotNil(t, output, "Expected some output")
+}
+
+// TestRunCrossClusterRecovery exercises end-to-end backup completion polling
+// and cross-cluster namespace recovery (COV-03).
+func TestRunCrossClusterRecovery(t *testing.T) {
+	t.Parallel()
+
+	options := setupOptions(t, "brs-xcrec", crossClusterExampleDir, []string{})
+	options.TerraformVars["brs_create_new_connection"] = true
+	options.TerraformVars["enable_recovery"] = true
+
+	options.IgnoreUpdates.List = append(options.IgnoreUpdates.List,
+		fmt.Sprintf(`module.source_backup_recovery.module.backup_recovery_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-continuous-backup"]`, options.Prefix),
+	)
+
+	options.PostApplyHook = func(o *testhelper.TestOptions) error {
+		status := terraform.OutputContext(t, context.Background(), o.TerraformOptions, "cross_cluster_recovery_status")
+		if !strings.Contains(status, "Recovery triggered") {
+			return fmt.Errorf("expected cross-cluster recovery to be triggered, got status: %q", status)
+		}
+		ns := terraform.OutputContext(t, context.Background(), o.TerraformOptions, "source_workload_namespace")
+		if ns == "" {
+			return fmt.Errorf("expected non-empty source_workload_namespace output")
+		}
+		return nil
+	}
+
+	// parallelism=1 on destroy prevents VPC removal from racing worker-node cleanup.
+	options.PreDestroyHook = func(o *testhelper.TestOptions) error {
+		o.TerraformOptions.ExtraArgs.Destroy = append(o.TerraformOptions.ExtraArgs.Destroy, "-parallelism=1")
+		return nil
+	}
+
+	output, err := options.RunTestConsistency()
+	assert.NoError(t, err, "This should not have errored")
+	assert.NotNil(t, output, "Expected some output")
+}
+
+// TestRunFullyConfigurableSameClusterRecovery exercises the DA in
+// full_backup_recovery + same-cluster mode with auto-protect and the default
+// Basic policy (COV-02 + COV-13).
+func TestRunFullyConfigurableSameClusterRecovery(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-rec-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-rec",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "enable_auto_protect":
+			vars[i].Value = "true"
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-rec-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "auto_protect_policy_name", Value: "Basic", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunCrossAccountVPEExample exercises examples/backup-recovery-with-vpe-cross-account
+// including two-stage execution_stage (cluster_prep -> brs_management) and S2S
+// IAM authorization (COV-04). Requires TF_VAR_source_ibmcloud_api_key.
+func TestRunCrossAccountVPEExample(t *testing.T) {
+	t.Parallel()
+
+	sourceAPIKey := os.Getenv("TF_VAR_source_ibmcloud_api_key")
+	if sourceAPIKey == "" {
+		t.Skip("Skipping cross-account VPE test: TF_VAR_source_ibmcloud_api_key is not set")
+	}
+
+	options := setupOptions(t, "brs-xavpe", crossAccountVPEExampleDir, []string{})
+	options.TerraformVars["source_ibmcloud_api_key"] = sourceAPIKey // pragma: allowlist secret
+
+	options.PreDestroyHook = func(o *testhelper.TestOptions) error {
+		o.TerraformOptions.ExtraArgs.Destroy = append(o.TerraformOptions.ExtraArgs.Destroy, "-parallelism=1")
+		return nil
+	}
+
+	output, err := options.RunTestConsistency()
+	assert.NoError(t, err, "This should not have errored")
+	assert.NotNil(t, output, "Expected some output")
+}
+
+// TestRunFullyConfigurableConnectedComponent exercises the DA in
+// deployment_mode = "connected_component", registering both source and target
+// clusters with a shared BRS instance without triggering backup or recovery (COV-05).
+func TestRunFullyConfigurableConnectedComponent(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	uid := strings.ToLower(random.UniqueID())
+	srcPrefix := fmt.Sprintf("ocp-cc-s-%s", uid)
+	tgtPrefix := fmt.Sprintf("ocp-cc-t-%s", uid)
+
+	// Provision source and target clusters concurrently to reduce wall-clock time.
+	var srcOpts, tgtOpts *terraform.Options
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		srcOpts = setupTerraform(t, srcPrefix, "./resources")
+	}()
+	go func() {
+		defer wg.Done()
+		tgtOpts = setupTerraform(t, tgtPrefix, "./resources")
+	}()
+	wg.Wait()
+
+	defer func() {
+		var cleanWg sync.WaitGroup
+		if srcOpts != nil {
+			cleanWg.Add(1)
+			go func() {
+				defer cleanWg.Done()
+				cleanupTerraform(t, srcOpts, srcPrefix)
+			}()
+		}
+		if tgtOpts != nil {
+			cleanWg.Add(1)
+			go func() {
+				defer cleanWg.Done()
+				cleanupTerraform(t, tgtOpts, tgtPrefix)
+			}()
+		}
+		cleanWg.Wait()
+	}()
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-cc",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, srcPrefix, options, srcOpts)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-cc-src-conn", srcPrefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "connected_component", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_resource_group_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_region", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "region"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_brs_connection_name", Value: fmt.Sprintf("%s-cc-tgt-conn", tgtPrefix), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_before_helm_destroy[0]",
+			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
+			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableQuiesceHooks exercises application-consistent backup
+// protection groups with pre/post snapshot quiescing hooks (COV-06).
+func TestRunFullyConfigurableQuiesceHooks(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-qsc-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-qsc",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-qsc-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list",
+			Value: []map[string]interface{}{
+				{
+					"name":                  fmt.Sprintf("%s-quiesce-pg", prefix),
+					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
+					"description":           "Application-consistent backup with pre/post snapshot quiescing hooks",
+					"leverage_csi_snapshot": true,
+					"delete_snapshots":      true,
+					"objects": []map[string]interface{}{
+						{
+							"name":                        "default",
+							"fail_backup_on_hook_failure": true,
+							"quiesce_groups": []map[string]interface{}{
+								{
+									"quiesce_mode": "kQuiesceTogether",
+									"quiesce_rules": []map[string]interface{}{
+										{
+											"pod_selector_labels": []map[string]interface{}{
+												{"key": "app", "value": "app-primary"},
+											},
+											"pre_snapshot_hooks": []map[string]interface{}{
+												{
+													"commands":      []string{"sh", "-c", "sync && echo pre-snapshot"},
+													"container":     "test-app",
+													"fail_on_error": true,
+													"timeout":       60,
+												},
+											},
+											"post_snapshot_hooks": []map[string]interface{}{
+												{
+													"commands":      []string{"sh", "-c", "echo post-snapshot"},
+													"container":     "test-app",
+													"fail_on_error": false,
+													"timeout":       30,
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableMultiZoneHADSC exercises a 3-zone HA Data Source
+// Connector deployment (dsc_replicas = 3, dsc_worker_pool_zones = 3) with
+// custom pod CPU/memory sizing on a 3-zone ROKS VPC cluster (COV-08).
+func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-ha-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"multi_zone": true,
+	})
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-ha",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "dsc_replicas":
+			vars[i].Value = "3"
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-ha-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "dsc_worker_pool_zones", Value: "3", DataType: "number"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_cpu_requests", Value: "2", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_cpu_limits", Value: "4", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_memory_requests", Value: "5Gi", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_memory_limits", Value: "8Gi", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableSharedWorkerPoolDSC exercises deploying the Data
+// Source Connector onto existing cluster worker nodes without creating a
+// dedicated DSC worker pool (source_create_dsc_worker_pool = false, COV-09).
+func TestRunFullyConfigurableSharedWorkerPoolDSC(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-shr-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-shr",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-shr-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "source_create_dsc_worker_pool", Value: "false", DataType: "bool"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableTaintedNodesDatamover exercises deploying BRS onto a
+// cluster with a tainted worker pool (workload=dedicated:NoSchedule) and custom
+// datamover_tolerations so cohesity-dm schedules onto the tainted node (COV-10).
+func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-tnt-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"create_tainted_worker_pool": true,
+	})
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-tnt",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-tnt-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "datamover_tolerations",
+			DataType: "list",
+			Value: []map[string]interface{}{
+				{
+					"key":      "workload",
+					"operator": "Equal",
+					"value":    "dedicated",
+					"effect":   "NoSchedule",
+				},
+			},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableDatamoverServiceTypes exercises alternative datamover
+// service types (kLoadBalancer, kClusterIp) and custom kHostPort numbers (COV-11).
+func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		shortTag    string
+		serviceType string
+		hostPort    int
+	}{
+		{name: "kHostPort_custom_port", shortTag: "dmhp", serviceType: "kHostPort", hostPort: 33770},
+		{name: "kLoadBalancer", shortTag: "dmlb", serviceType: "kLoadBalancer"},
+		{name: "kClusterIp", shortTag: "dmci", serviceType: "kClusterIp"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+			require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+			prefix := fmt.Sprintf("ocp-%s-%s", tc.shortTag, strings.ToLower(random.UniqueID()))
+			existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+			defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+			options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+				Testing:               t,
+				Prefix:                fmt.Sprintf("fc-%s", tc.shortTag),
+				TarIncludePatterns:    tarIncludePatterns,
+				TemplateFolder:        fullyConfigurableTerraformDir,
+				Tags:                  []string{"test-schematic"},
+				DeleteWorkspaceOnFail: false,
+			})
+
+			vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+			for i, v := range vars {
+				if v.Name == "source_brs_connection_name" {
+					vars[i].Value = fmt.Sprintf("%s-%s-conn", prefix, tc.shortTag)
+				}
+			}
+			vars = append(vars,
+				testschematic.TestSchematicTerraformVar{Name: "datamover_service_type", Value: tc.serviceType, DataType: "string"},
+			)
+			if tc.hostPort > 0 {
+				vars = append(vars,
+					testschematic.TestSchematicTerraformVar{Name: "datamover_hostport_number", Value: fmt.Sprintf("%d", tc.hostPort), DataType: "number"},
+				)
+			}
+			options.TerraformVars = vars
+			options.IgnoreUpdates = testhelper.Exemptions{
+				List: []string{
+					"module.source_cluster_prep.helm_release.data_source_connector[0]",
+					"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+					"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+					"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+					"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+					"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+					"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+				},
+			}
+
+			require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+		})
+	}
+}
+
+// TestRunFullyConfigurableNonCSIBackup exercises protection groups configured
+// for non-CSI / non-snapshot backups with volume_backup_failure = true and
+// enable_indexing = false (COV-12).
+func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-ncsi-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-ncsi",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-ncsi-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list",
+			Value: []map[string]interface{}{
+				{
+					"name":                  fmt.Sprintf("%s-non-csi-pg", prefix),
+					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
+					"description":           "Non-CSI / non-snapshot backup with fail-on-volume-error and indexing disabled",
+					"leverage_csi_snapshot": false,
+					"non_snapshot_backup":   true,
+					"volume_backup_failure": true,
+					"enable_indexing":       false,
+					"delete_snapshots":      true,
+					"objects": []map[string]interface{}{
+						{
+							"name": "default",
+						},
+					},
+				},
+			},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableMultiPGRecoverySelection exercises explicit
+// recovery_protection_group_name selection when multiple protection groups are
+// defined in full_backup_recovery mode (COV-14).
+func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-mpg-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-mpg",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	secondaryPGName := fmt.Sprintf("%s-pg-secondary", prefix)
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-mpg-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_protection_group_name", Value: secondaryPGName, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-sec-", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list",
+			Value: []map[string]interface{}{
+				{
+					"name":             fmt.Sprintf("%s-pg-primary", prefix),
+					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
+					"delete_snapshots": true,
+					"objects":          []map[string]interface{}{{"name": "default"}},
+				},
+				{
+					"name":             secondaryPGName,
+					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
+					"delete_snapshots": true,
+					"objects":          []map[string]interface{}{{"name": "default"}},
+				},
+			},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableHeterogeneousROKSToIKS exercises heterogeneous
+// cross-cluster recovery from a ROKS VPC source cluster to an IKS VPC target
+// cluster using target_kube_type and target_connection_env_type (COV-15).
+func TestRunFullyConfigurableHeterogeneousROKSToIKS(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	uid := strings.ToLower(random.UniqueID())
+	srcPrefix := fmt.Sprintf("ocp-het-s-%s", uid)
+	tgtPrefix := fmt.Sprintf("iks-het-t-%s", uid)
+
+	// Provision ROKS source cluster and IKS target cluster concurrently.
+	var srcOpts, tgtOpts *terraform.Options
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		srcOpts = setupTerraform(t, srcPrefix, "./resources")
+	}()
+	go func() {
+		defer wg.Done()
+		tgtOpts = setupTerraform(t, tgtPrefix, "./resources", map[string]interface{}{
+			"use_iks": true,
+		})
+	}()
+	wg.Wait()
+
+	defer func() {
+		var cleanWg sync.WaitGroup
+		if srcOpts != nil {
+			cleanWg.Add(1)
+			go func() {
+				defer cleanWg.Done()
+				cleanupTerraform(t, srcOpts, srcPrefix)
+			}()
+		}
+		if tgtOpts != nil {
+			cleanWg.Add(1)
+			go func() {
+				defer cleanWg.Done()
+				cleanupTerraform(t, tgtOpts, tgtPrefix)
+			}()
+		}
+		cleanWg.Wait()
+	}()
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-het",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, srcPrefix, options, srcOpts)
+	for i, v := range vars {
+		switch v.Name {
+		case "enable_auto_protect":
+			vars[i].Value = "true"
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-het-src-conn", srcPrefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "cross-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "auto_protect_policy_name", Value: "Basic", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-het-", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_resource_group_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_region", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "region"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_kube_type", Value: "kubernetes", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_connection_env_type", Value: "kIksVpc", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_brs_connection_name", Value: fmt.Sprintf("%s-het-tgt-conn", tgtPrefix), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_before_helm_destroy[0]",
+			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
+			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableCustomImagesAndChartURI exercises explicit
+// dsc_chart_uri pinning and registration_images overrides for private
+// or air-gapped registry deployments (COV-17).
+func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-img-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-img",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-img-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "dsc_chart_uri",
+			DataType: "string",
+			Value:    "oci://icr.io/brs-charts/brs-ds-connector-chart:7.3.13-release-20261002-46146703@sha256:7add3258775c29182333794222ffac4b0d77f6bd176c3e4c042f53f6332cfae1", // pragma: allowlist secret
+		},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "registration_images",
+			DataType: "object",
+			Value: map[string]interface{}{
+				"data_mover":                  "icr.io/ext/brs/cohesity-datamover:7.3.13",
+				"cohesity_dataprotect_plugin": "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13",
+				"velero":                      "icr.io/ext/brs/oadp-velero:1.6.0",
+				"velero_aws_plugin":           "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0",
+				"velero_openshift_plugin":     "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0",
+			},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableAdvancedPolicies exercises advanced DA var.policies
+// features: WORM DataLock (Administrative mode with short retention for clean
+// teardown), week_schedule, extended_retention, blackout_window, run_timeouts,
+// and mixing create_new_policy = true with create_new_policy = false (COV-18).
+func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-pol-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-pol",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	advPolicyName := fmt.Sprintf("%s-adv-policy", prefix)
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-pol-conn", prefix)
+		case "policies":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":              advPolicyName,
+					"create_new_policy": true,
+					"schedule": map[string]interface{}{
+						"unit": "Weeks",
+						"week_schedule": map[string]interface{}{
+							"day_of_week": []string{"Monday", "Thursday"},
+						},
+					},
+					"retention": map[string]interface{}{
+						"duration": 2,
+						"unit":     "Days",
+						"data_lock_config": map[string]interface{}{
+							"mode":     "Administrative",
+							"unit":     "Days",
+							"duration": 1,
+						},
+					},
+					"extended_retention": []map[string]interface{}{
+						{
+							"schedule": map[string]interface{}{
+								"unit":      "Weeks",
+								"frequency": 1,
+							},
+							"retention": map[string]interface{}{
+								"duration": 7,
+								"unit":     "Days",
+							},
+							"run_type": "Regular",
+						},
+					},
+					"blackout_window": []map[string]interface{}{
+						{
+							"day": "Sunday",
+							"start_time": map[string]interface{}{
+								"hour":      2,
+								"minute":    0,
+								"time_zone": "UTC",
+							},
+							"end_time": map[string]interface{}{
+								"hour":      4,
+								"minute":    0,
+								"time_zone": "UTC",
+							},
+						},
+					},
+					"run_timeouts": []map[string]interface{}{
+						{
+							"timeout_mins": 120,
+							"backup_type":  "kRegular",
+						},
+					},
+				},
+				{
+					"name":              "Basic",
+					"create_new_policy": false,
+				},
+			}
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":             fmt.Sprintf("%s-adv-pol-pg", prefix),
+					"policy_name":      advPolicyName,
+					"delete_snapshots": true,
+					"objects": []map[string]interface{}{
+						{"name": "default"},
+					},
+				},
+			}
+		}
+	}
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableNewBRSInstance exercises provisioning a brand-new
+// BRS instance via the DA (create_new_brs_instance = true, without
+// existing_brs_instance_crn) and registering a cluster against it (COV-18).
+func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-brs-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-newbrs",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	baseVars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	vars := make([]testschematic.TestSchematicTerraformVar, 0, len(baseVars)+3)
+	for _, v := range baseVars {
+		if v.Name == "existing_brs_instance_crn" {
+			continue
+		}
+		if v.Name == "source_brs_connection_name" {
+			v.Value = fmt.Sprintf("%s-newbrs-conn", prefix)
+		}
+		vars = append(vars, v)
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "create_new_brs_instance",
+			DataType: "bool",
+			Value:    "true",
+		},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "brs_instance_name",
+			DataType: "string",
+			Value:    fmt.Sprintf("%s-brs", prefix),
+		},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "resource_tags",
+			DataType: "list(string)",
+			Value:    []string{"test:cov-18"},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableAdvancedPGFiltersAndTags exercises add_cluster_tags = true
+// (verifying zero tag drift on idempotency check), cluster-scoped selected_resources,
+// label include/exclude filters, advanced_configs, and cancel_pg_runs.sh on destroy (COV-19).
+func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-flt-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-flt",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-flt-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":               fmt.Sprintf("%s-adv-flt-pg", prefix),
+					"policy_name":        fmt.Sprintf("%s-test-policy", prefix),
+					"priority":           "kHigh",
+					"abort_in_blackouts": true,
+					"delete_snapshots":   true,
+					"include_params": map[string]interface{}{
+						"label_combination_method": "OR",
+						"selected_resources": []map[string]interface{}{
+							{
+								"api_group":         "rbac.authorization.k8s.io",
+								"version":           "v1",
+								"kind":              "ClusterRole",
+								"name":              "clusterroles",
+								"is_cluster_scoped": true,
+							},
+						},
+					},
+					"exclude_params": map[string]interface{}{
+						"label_combination_method": "AND",
+						"label_vector": []map[string]interface{}{
+							{"key": "backup", "value": "skip"},
+						},
+					},
+					"advanced_configs": []map[string]interface{}{
+						{"key": "k8s_velero_timeout_mins", "value": "90"},
+					},
+					"objects": []map[string]interface{}{
+						{"name": "default"},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars, testschematic.TestSchematicTerraformVar{
+		Name:     "add_cluster_tags",
+		DataType: "bool",
+		Value:    "true",
+	})
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableCrossRegionAndToggles exercises cross-region BRS +
+// multi-region source/target cluster wiring (source_cluster_region != BRS region
+// != target_cluster_region), manage_vpc_block_csi_addon = false,
+// create_source_cluster_brs_vpe_gateway = false, and
+// create_target_cluster_brs_vpe_gateway = true (COV-20).
+func TestRunFullyConfigurableCrossRegionAndToggles(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-xreg-%s", strings.ToLower(random.UniqueID()))
+	srcPrefix := fmt.Sprintf("%s-src", prefix)
+	tgtPrefix := fmt.Sprintf("%s-tgt", prefix)
+
+	// Pick two distinct regions for source and target clusters (both distinct from
+	// the au-syd BRS instance when possible).
+	srcRegion := "us-south"
+	tgtRegion := "eu-de"
+
+	var srcOpts, tgtOpts *terraform.Options
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		srcOpts = setupTerraform(t, srcPrefix, "./resources", map[string]interface{}{
+			"region": srcRegion,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		tgtOpts = setupTerraform(t, tgtPrefix, "./resources", map[string]interface{}{
+			"region": tgtRegion,
+		})
+	}()
+	wg.Wait()
+	defer cleanupTerraform(t, srcOpts, srcPrefix)
+	defer cleanupTerraform(t, tgtOpts, tgtPrefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-xreg",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, srcOpts)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-xreg-src-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "connected_component", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "source_cluster_region", Value: srcRegion, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_region", Value: tgtRegion, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_resource_group_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_brs_connection_name", Value: fmt.Sprintf("%s-xreg-tgt-conn", prefix), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "manage_vpc_block_csi_addon", Value: "false", DataType: "bool"},
+		testschematic.TestSchematicTerraformVar{Name: "create_source_cluster_brs_vpe_gateway", Value: "false", DataType: "bool"},
+		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// fetchClusterKubeconfig downloads an admin kubeconfig for clusterID into a
+// temporary directory and returns the path to the generated kubeconfig file.
+func fetchClusterKubeconfig(t *testing.T, clusterID string) string {
+	t.Helper()
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "kubeconfig.yml")
+	cmd := exec.Command("ibmcloud", "ks", "cluster", "config", "--cluster", clusterID, "--admin", "--output", "yaml") // #nosec G204
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "Failed to fetch kubeconfig for cluster %s: %s", clusterID, string(out))
+	require.NoError(t, os.WriteFile(outPath, out, 0o600), "Failed to write kubeconfig")
+	return outPath
+}
+
+// TestRunDoubleRegistrationGuardE2E pre-creates a conflicting
+// brs-backup-agent-test namespace on the cluster and verifies that the DA
+// fails fast during apply via check-existing-registration.sh (COV-21).
+func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-grd-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	const conflictNS = "brs-backup-agent-test"
+	createCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "create", "namespace", conflictNS) // #nosec G204
+	out, err := createCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to create conflict namespace %s: %s", conflictNS, string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", conflictNS, "--ignore-not-found").Run() // #nosec G204
+	}()
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-grd",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: true,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-grd-conn", prefix)
+		}
+	}
+	options.TerraformVars = vars
+
+	err = options.RunSchematicTest()
+	require.Error(t, err, "Expected apply to fail fast when a conflicting brs-backup-agent-* namespace exists")
+}
+
+// TestRunStaleDSCPVCRecoveryE2E creates an orphaned DSC PVC (with 0 pods) in
+// ibm-brs-data-source-connector and verifies that purge-stale-dsc-pvc.sh purges
+// the stale PVC so DSC Helm installation succeeds cleanly (COV-21).
+func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-pvc-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	const dscNS = "ibm-brs-data-source-connector"
+	orphanManifest := `apiVersion: v1
+kind: Namespace
+metadata:
+  name: ibm-brs-data-source-connector
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-dsc-0
+  namespace: ibm-brs-data-source-connector
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  resources:
+    requests:
+      storage: 10Gi
+`
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(orphanManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed orphaned DSC PVC in %s: %s", dscNS, string(out))
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-pvc",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-pvc-conn", prefix)
+		}
+	}
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "Expected stale DSC PVC to be purged and DSC to install cleanly")
+}
+
+// TestRunFullyConfigurableClassicToVPCStorageClassMapping exercises Classic-to-VPC
+// cross-cluster migration with recovery_storage_class_mapping (ibmc-block-* ->
+// ibmc-vpc-block-metro-*) via the DA (COV-07).
+//
+// Requires TF_VAR_classic_source_cluster_id, TF_VAR_iaas_classic_username, and
+// TF_VAR_iaas_classic_api_key; skips cleanly when Classic credentials/cluster
+// are not configured in the environment.
+func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
+	t.Parallel()
+
+	classicClusterID := os.Getenv("TF_VAR_classic_source_cluster_id")
+	classicUser := os.Getenv("TF_VAR_iaas_classic_username")
+	classicKey := os.Getenv("TF_VAR_iaas_classic_api_key")
+	if classicClusterID == "" || classicUser == "" || classicKey == "" {
+		t.Skip("Skipping Classic->VPC migration test: TF_VAR_classic_source_cluster_id, TF_VAR_iaas_classic_username, and TF_VAR_iaas_classic_api_key must be set")
+	}
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("cls-vpc-%s", strings.ToLower(random.UniqueID()))
+	tgtPrefix := fmt.Sprintf("%s-tgt", prefix)
+
+	// Provision a VPC IKS target cluster to receive the migrated workloads.
+	tgtOpts := setupTerraform(t, tgtPrefix, "./resources", map[string]interface{}{
+		"use_iks": true,
+	})
+	defer cleanupTerraform(t, tgtOpts, tgtPrefix)
+
+	tgtRegion := terraform.OutputContext(t, context.Background(), tgtOpts, "region")
+	tgtClusterID := terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id")
+	tgtRGID := terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id")
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-clsvpc",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	options.TerraformVars = []testschematic.TestSchematicTerraformVar{
+		{Name: "ibmcloud_api_key", Value: options.RequiredEnvironmentVars["TF_VAR_ibmcloud_api_key"], DataType: "string", Secure: true},
+		{Name: "iaas_classic_username", Value: classicUser, DataType: "string", Secure: true},
+		{Name: "iaas_classic_api_key", Value: classicKey, DataType: "string", Secure: true},
+		{Name: "source_cluster_id", Value: classicClusterID, DataType: "string"},
+		{Name: "source_cluster_resource_group_id", Value: tgtRGID, DataType: "string"},
+		{Name: "source_kube_type", Value: "kubernetes", DataType: "string"},
+		{Name: "source_connection_env_type", Value: "kIksClassic", DataType: "string"},
+		{Name: "source_brs_connection_name", Value: fmt.Sprintf("%s-cls-src-conn", prefix), DataType: "string"},
+		{Name: "source_brs_create_new_connection", Value: "true", DataType: "bool"},
+		{Name: "target_cluster_id", Value: tgtClusterID, DataType: "string"},
+		{Name: "target_cluster_resource_group_id", Value: tgtRGID, DataType: "string"},
+		{Name: "target_cluster_region", Value: tgtRegion, DataType: "string"},
+		{Name: "target_kube_type", Value: "kubernetes", DataType: "string"},
+		{Name: "target_connection_env_type", Value: "kIksVpc", DataType: "string"},
+		{Name: "target_brs_connection_name", Value: fmt.Sprintf("%s-vpc-tgt-conn", prefix), DataType: "string"},
+		{Name: "existing_brs_instance_crn", Value: existing_brs_instance_crn, DataType: "string"},
+		{Name: "region", Value: tgtRegion, DataType: "string"},
+		{Name: "brs_endpoint_type", Value: "public", DataType: "string"},
+		{Name: "source_cluster_config_endpoint_type", Value: "private", DataType: "string"},
+		{Name: "dsc_replicas", Value: "1", DataType: "number"},
+		{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		{Name: "recovery_type", Value: "cross-cluster", DataType: "string"},
+		{Name: "recovery_namespace_prefix", Value: "migrated-", DataType: "string"},
+		{Name: "enable_auto_protect", Value: "true", DataType: "bool"},
+		{Name: "auto_protect_policy_name", Value: "Basic", DataType: "string"},
+		{Name: "create_source_cluster_brs_vpe_gateway", Value: "false", DataType: "bool"},
+		{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
+		{
+			Name:     "recovery_storage_class_mapping",
+			DataType: "map(string)",
+			Value: map[string]string{
+				"ibmc-block-silver": "ibmc-vpc-block-metro-5iops-tier",
+				"ibmc-block-gold":   "ibmc-vpc-block-metro-10iops-tier",
+			},
+		},
+	}
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }

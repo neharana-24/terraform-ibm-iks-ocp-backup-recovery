@@ -49,7 +49,13 @@ locals {
   brs_connector_metadata = (
     var.brs_connector_metadata != null
     ? var.brs_connector_metadata
-    : try(data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list, [])
+    : [
+      for conn in try(data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list, []) : {
+        k8s_platform_type  = conn.k8s_platform_type
+        helm_chart_oci_ref = conn.helm_chart_oci_ref
+        helm_install_cmd   = conn.helm_install_cmd
+      }
+    ]
   )
   discovered_k8s_connector = try(
     [
@@ -572,7 +578,7 @@ resource "terraform_data" "purge_stale_dsc_pvc" {
 ##############################################################################
 
 data "ibm_backup_recovery_connectors_metadata" "connectors_metadata" {
-  count           = local.stage_dsc_helm_deployment && var.dsc_chart_uri == null && var.brs_connector_metadata == null ? 1 : 0
+  count           = local.stage_dsc_helm_deployment && var.dsc_chart_uri == null && var.execution_stage != "cluster_prep" && var.brs_connector_metadata == null ? 1 : 0
   x_ibm_tenant_id = var.brs_tenant_id
   endpoint_type   = var.brs_endpoint_type
   instance_id     = var.brs_instance_guid
