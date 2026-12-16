@@ -394,12 +394,13 @@ pg_delete() {
 
   while [[ "${attempt}" -le "${max_attempts}" ]]; do
     echo "Deleting protection group ${API_PG_ID} (attempt ${attempt}/${max_attempts})..." >&2
+    rc=0
     delete_out=$(ibmcloud backup-recovery protection-group delete \
       --id "${API_PG_ID}" \
       --xibm-tenant-id "${TENANT}" \
       --delete-snapshots=true \
       --force \
-      -q 2>&1); rc=$?
+      -q 2>&1) || rc=$?
     vlog "protection-group delete (attempt ${attempt})" "${delete_out}"
 
     if [[ $rc -eq 0 ]]; then
