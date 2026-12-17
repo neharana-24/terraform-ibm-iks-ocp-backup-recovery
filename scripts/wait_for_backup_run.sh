@@ -170,7 +170,12 @@ main() {
   # Format: clusterid/::8009179080677672:1753125047518:126734
   # API expects: 8009179080677672:1753125047518:126734 (pattern: ^\d+:\d+:\d+$)
   local api_pg_id="${PROTECTION_GROUP_ID#*::}"
-  echo "Protection Group ID (for API): ${api_pg_id}" | tee -a "$debug_file" >&2
+  echo "Protection Group ID (for API): ${api_pg_id:-<pending discovery>}" | tee -a "$debug_file" >&2
+
+  if [[ -z "$api_pg_id" && -z "${BRS_SOURCE_ID:-}" ]]; then
+    echo "ERROR: PROTECTION_GROUP_ID is empty and BRS_SOURCE_ID is not set; cannot poll backup runs." >&2
+    exit 1
+  fi
 
   echo "Timeout: ${TIMEOUT_MINUTES} minutes" | tee -a "$debug_file" >&2
   echo "Debug log: ${debug_file}" | tee -a "$debug_file" >&2
@@ -208,6 +213,40 @@ main() {
       token_obtained_at=$(date +%s)
       echo "IAM token refreshed" | tee -a "$debug_file" >&2
     fi
+
+    # When enable_auto_protect = true, BRS creates AutoProtectK8s-* asynchronously
+    # after registration so PROTECTION_GROUP_ID may be empty at apply time.
+    # Discover it from the registration or protection-groups list before polling runs.
+    if [[ -z "$api_pg_id" ]]; then
+      echo "Discovering auto-protect protection group for source ${BRS_SOURCE_ID}..." | tee -a "$debug_file" >&2
+      local reg_resp discovered_id=""
+      reg_resp=$(call_api "GET" "/v2/data-protect/sources/registrations/${BRS_SOURCE_ID}")
+      if [[ "$reg_resp" != "__HTTP_000__" && "$reg_resp" != "__HTTP_404__" ]]; then
+        discovered_id=$(echo "$reg_resp" | jq -r '.kubernetesParams.autoProtectConfig.protectionGroupId // empty' 2>/dev/null || true)
+      fi
+      if [[ -z "$discovered_id" ]]; then
+        local pg_list_resp
+        pg_list_resp=$(call_api "GET" "/v2/data-protect/protection-groups?environments=kKubernetes")
+        if [[ "$pg_list_resp" != "__HTTP_000__" && "$pg_list_resp" != "__HTTP_404__" ]]; then
+          discovered_id=$(echo "$pg_list_resp" | jq -r --arg sid "${BRS_SOURCE_ID}" '
+            (.protectionGroups // [])[]
+            | select((.name // "" | startswith("AutoProtectK8s"))
+              and ((.kubernetesParams.objects // []) | any((.id | tostring) == $sid)))
+            | .id // empty
+          ' 2>/dev/null | head -n 1 || true)
+        fi
+      fi
+      if [[ -n "$discovered_id" ]]; then
+        api_pg_id="${discovered_id#*::}"
+        PROTECTION_GROUP_ID="${discovered_id}"
+        echo "Discovered auto-protect protection group ID: ${api_pg_id}" | tee -a "$debug_file" >&2
+      else
+        echo "Auto-protect protection group not created yet, waiting ${POLL_INTERVAL_SECONDS}s..." | tee -a "$debug_file" >&2
+        sleep "$POLL_INTERVAL_SECONDS"
+        continue
+      fi
+    fi
+
     echo "=== Polling at $(date) ===" | tee -a "$debug_file" >&2
     echo "Calling API: GET /v2/data-protect/protection-groups/${api_pg_id}/runs?includeObjectDetails=true" | tee -a "$debug_file" >&2
 

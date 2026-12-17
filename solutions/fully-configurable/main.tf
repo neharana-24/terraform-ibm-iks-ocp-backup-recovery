@@ -703,14 +703,16 @@ resource "terraform_data" "wait_for_backup" {
     # string) so that a null/unknown value at plan time does not cause
     # "Cannot include a null value in a string template".
     protection_group_id = local.recovery_pg_id
+    source_id           = try(split("::", module.protect_cluster.source_registration_id)[1], "")
   }
 
   provisioner "local-exec" {
-    command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' $BRS_PG_ID '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /dev/null"
+    command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' \"$BRS_PG_ID\" '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /dev/null"
     interpreter = ["/bin/bash", "-c"]
     environment = {
       IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
       BRS_PG_ID        = self.input.protection_group_id
+      BRS_SOURCE_ID    = self.input.source_id
     }
   }
 }
@@ -754,7 +756,7 @@ data "ibm_backup_recovery_object_snapshots" "latest" {
   lifecycle {
     postcondition {
       condition     = length(self.snapshots) > 0
-      error_message = "No snapshot found for object ${local.snapshot_object_id} after the backup run. Increase the wait or check BRS."
+      error_message = "No snapshot found for object ${coalesce(local.snapshot_object_id, "unknown")} after the backup run. Increase the wait or check BRS."
     }
   }
 }

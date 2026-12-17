@@ -470,6 +470,60 @@ fi
 rm -rf "$MOCK_DIR" "$CANCEL_STATE" "$CANCEL_PAYLOAD" "$PAUSE_ARGS" "$CANCEL_CALLED"
 
 ###############################################################################
+# 8. wait_for_backup_run.sh (empty PG ID guard & auto-protect PG discovery)
+###############################################################################
+echo "--- 8. wait_for_backup_run.sh ---"
+MOCK_DIR=$(mktemp -d)
+cat > "$MOCK_DIR/sleep" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$MOCK_DIR/sleep"
+
+# 8a. Empty PROTECTION_GROUP_ID without BRS_SOURCE_ID fails fast with exit 1
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run empty PG ID without BRS_SOURCE_ID exits 1" "1" "$rc"
+
+# 8b. Empty PROTECTION_GROUP_ID WITH BRS_SOURCE_ID discovers AutoProtectK8s PG
+#     from /v2/data-protect/sources/registrations/<sid> and returns snapshot JSON
+cat > "$MOCK_DIR/curl" << 'EOF'
+#!/usr/bin/env bash
+url=""
+for arg in "$@"; do
+  if [[ "$arg" == http* ]]; then
+    url="$arg"
+  fi
+done
+case "$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/sources/registrations/19714"*)
+    printf '{"kubernetesParams":{"autoProtectConfig":{"protectionGroupId":"111:222:333"}}}\n200' ;;
+  *"/protection-groups/111:222:333/runs"*)
+    printf '{"runs":[{"id":"run-99","localBackupInfo":{"status":"Succeeded","snapshotInfo":{"snapshotId":"snap-ap-001"}}}]}\n200' ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" BRS_SOURCE_ID="19714" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run auto-protect discovery exits 0" "0" "$rc"
+assert_eq "wait_for_backup_run auto-protect discovery snapshot_id" "snap-ap-001" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+assert_eq "wait_for_backup_run auto-protect discovery pg_id" "111:222:333" "$(echo "$wait_out" | jq -r '.protection_group_id')"
+rm -rf "$MOCK_DIR"
+
+###############################################################################
 # Summary
 ###############################################################################
 echo ""
