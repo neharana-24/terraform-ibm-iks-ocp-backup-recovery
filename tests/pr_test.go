@@ -541,10 +541,12 @@ func verifyVPEDNSFromDSCPod(t *testing.T, opts *testhelper.TestOptions, vpeIPsOu
 		outBytes, execErr := cmd.CombinedOutput()
 		lastOut = strings.TrimSpace(string(outBytes))
 		if execErr == nil {
-			fields := strings.Fields(lastOut)
-			if len(fields) > 0 && expectedIPs[fields[0]] {
-				t.Logf("Verified VPE DNS routing: %s resolved to VPEG IP %s", brsPrivateHost, fields[0])
-				return nil
+			for _, line := range strings.Split(lastOut, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) > 0 && expectedIPs[fields[0]] {
+					t.Logf("Verified VPE DNS routing: %s resolved to VPEG IP %s", brsPrivateHost, fields[0])
+					return nil
+				}
 			}
 		}
 		t.Logf("Attempt %d/6: waiting for %s to resolve to VPEG IP (got: %q)", attempt, brsPrivateHost, lastOut)
