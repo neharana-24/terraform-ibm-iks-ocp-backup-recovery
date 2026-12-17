@@ -569,15 +569,16 @@ module "target_cluster_registration" {
   brsagent_token = module.target_cluster_prep[0].brsagent_token
 
   # DSC settings referenced during registration
-  dsc_chart_uri             = var.dsc_chart_uri
-  dsc_name                  = var.dsc_name
-  dsc_namespace             = var.dsc_namespace
-  datamover_service_type    = var.datamover_service_type
-  datamover_hostport_number = var.datamover_hostport_number
-  datamover_tolerations     = var.datamover_tolerations
-  registration_images       = var.registration_images
-  upgrade_mode              = var.upgrade_mode
-  enable_auto_protect       = false # Don't auto-protect target cluster
+  dsc_chart_uri                        = var.dsc_chart_uri
+  dsc_name                             = var.dsc_name
+  dsc_namespace                        = var.dsc_namespace
+  datamover_service_type               = var.datamover_service_type
+  datamover_hostport_number            = var.datamover_hostport_number
+  datamover_tolerations                = var.datamover_tolerations
+  registration_images                  = var.registration_images
+  upgrade_mode                         = var.upgrade_mode
+  approve_kubernetes_component_upgrade = var.approve_kubernetes_component_upgrade
+  enable_auto_protect                  = false # Don't auto-protect target cluster
 
   # No protection groups for target (it's just a recovery destination)
   protection_groups = null
@@ -734,14 +735,23 @@ resource "time_sleep" "wait_for_snapshot_visibility" {
 locals {
   snapshot_source_id = tostring(tonumber(split("::", module.protect_cluster.source_registration_id)[1]))
 
-  snapshot_object_id = try([
+  snapshot_object_id = try(flatten([
     for env in try(module.protect_cluster.protection_sources.protection_sources, []) : [
       for cluster_node in(env.nodes != null ? env.nodes : []) :
       tonumber(cluster_node.protection_source[0].id)
-      if cluster_node.protection_source != null && length(cluster_node.protection_source) > 0 &&
-      tostring(cluster_node.protection_source[0].id) == local.snapshot_source_id
+      if cluster_node.protection_source != null && length(cluster_node.protection_source) > 0 && (
+        # IKS path — source_id is the cluster node's own object ID
+        tostring(cluster_node.protection_source[0].id) == local.snapshot_source_id ||
+        # OCP path — source_id appears as parent_id on one of the cluster's namespace children
+        anytrue([
+          for namespace_node in(cluster_node.nodes != null ? cluster_node.nodes : []) :
+          namespace_node.protection_source != null &&
+          length(namespace_node.protection_source) > 0 &&
+          tostring(try(namespace_node.protection_source[0].parent_id, "")) == local.snapshot_source_id
+        ])
+      )
     ]
-  ][0][0], null)
+  ])[0], null)
 }
 
 # Snapshots of the cluster object taken by the backup run that wait_for_backup
@@ -809,12 +819,15 @@ resource "terraform_data" "recovery_trigger" {
   }
 
   input = {
-    url               = module.protect_cluster.brs_instance_url
-    tenant            = module.protect_cluster.brs_tenant_id
-    endpoint_type     = var.brs_endpoint_type
-    instance_id       = module.protect_cluster.brs_instance_guid
-    api_key           = sensitive(var.ibmcloud_api_key)
-    pg_id             = local.recovery_pg_id
+    url           = module.protect_cluster.brs_instance_url
+    tenant        = module.protect_cluster.brs_tenant_id
+    endpoint_type = var.brs_endpoint_type
+    instance_id   = module.protect_cluster.brs_instance_guid
+    api_key       = sensitive(var.ibmcloud_api_key)
+    # When enable_auto_protect = true with no explicit protection_groups, local.recovery_pg_id is ""
+    # because BRS creates AutoProtectK8s-* asynchronously. Fall back to the protection_group_id
+    # recorded on the latest snapshot (stripping any "<tenant>::" prefix).
+    pg_id             = local.recovery_pg_id != "" ? local.recovery_pg_id : try(reverse(split("::", data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].protection_group_id))[0], "")
     namespace_prefix  = var.recovery_namespace_prefix
     target_source_id  = var.recovery_type == "cross-cluster" ? tostring(tonumber(split("::", module.target_cluster_registration[0].source_registration_id)[1])) : ""
     binaries_path     = "/tmp"

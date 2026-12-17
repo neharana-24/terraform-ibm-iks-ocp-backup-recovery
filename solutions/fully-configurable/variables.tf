@@ -261,6 +261,7 @@ variable "protection_groups" {
     exclude_object_ids = optional(list(number))
 
     # Label-based namespace selection (2D arrays: inner list = AND, outer list = OR)
+    source_id           = optional(number)
     label_ids           = optional(list(list(number)))
     exclude_label_ids   = optional(list(list(number)))
     label_names         = optional(list(list(string)))
@@ -353,6 +354,15 @@ variable "protection_groups" {
   }))
   default  = null
   nullable = true
+
+  validation {
+    condition = var.protection_groups == null || alltrue([
+      for pg in coalesce(var.protection_groups, []) :
+      pg.cluster_scoped_resource_inclusion_policy == null ||
+      contains(["kIncludeAll", "kExcludeAll", "kDependentOnly", "kGranularSelection"], pg.cluster_scoped_resource_inclusion_policy)
+    ])
+    error_message = "`cluster_scoped_resource_inclusion_policy` must be null or one of 'kIncludeAll', 'kExcludeAll', 'kDependentOnly', or 'kGranularSelection'."
+  }
 }
 
 
@@ -497,13 +507,12 @@ variable "registration_images" {
     data_mover                  = optional(string)
     velero                      = optional(string)
     velero_aws_plugin           = optional(string)
-    velero_kubevirt_plugin      = optional(string)
     velero_openshift_plugin     = optional(string)
     cohesity_dataprotect_plugin = optional(string)
     init_container              = optional(string)
   })
   default     = null
-  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. Must not be specified when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`."
+  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. Must not be specified when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`. Note: `velero_kubevirt_plugin_image_location` is computed-only in `ibm` provider v2.12.0 and is therefore not configurable here."
 }
 
 variable "upgrade_mode" {
@@ -515,13 +524,18 @@ variable "upgrade_mode" {
     condition     = var.upgrade_mode == null || contains(["kManual", "kAlwaysAsk", "kAlwaysAllow"], var.upgrade_mode)
     error_message = "`upgrade_mode` must be null or one of 'kManual', 'kAlwaysAsk', or 'kAlwaysAllow'."
   }
+
+  validation {
+    condition     = var.upgrade_mode == null || var.upgrade_mode == "kManual" || var.registration_images == null
+    error_message = "`registration_images` must be null when `upgrade_mode` is 'kAlwaysAsk' or 'kAlwaysAllow'."
+  }
 }
 
 variable "approve_kubernetes_component_upgrade" {
   type        = bool
   default     = false
   nullable    = false
-  description = "When true, creates an `ibm_backup_recovery_kubernetes_component_upgrade_action` resource with `action = \"Approve\"` to approve pending Kubernetes component upgrades for sources registered with `upgrade_mode = \"kAlwaysAsk\"`."
+  description = "When true, creates an `ibm_backup_recovery_kubernetes_component_upgrade_action` resource with `action = \"Approve\"` to approve pending Kubernetes component upgrades for sources registered with `upgrade_mode = \"kAlwaysAsk\"`. Note: this is a one-shot action resource in Terraform state; to approve subsequent upgrades later, toggle this flag or taint/replace the resource."
 }
 
 variable "source_kube_type" {

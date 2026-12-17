@@ -534,7 +534,21 @@
             },
             {
               "key": "upgrade_mode",
-              "display_name": "Kubernetes Component Upgrade Mode"
+              "display_name": "Kubernetes Component Upgrade Mode",
+              "options": [
+                {
+                  "displayname": "Manual (kManual)",
+                  "value": "kManual"
+                },
+                {
+                  "displayname": "Always Ask (kAlwaysAsk)",
+                  "value": "kAlwaysAsk"
+                },
+                {
+                  "displayname": "Always Allow (kAlwaysAllow)",
+                  "value": "kAlwaysAllow"
+                }
+              ]
             },
             {
               "key": "approve_kubernetes_component_upgrade",

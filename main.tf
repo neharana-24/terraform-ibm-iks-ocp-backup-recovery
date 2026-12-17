@@ -796,7 +796,6 @@ resource "ibm_backup_recovery_source_registration" "source_registration" {
     init_container_image_location              = try(var.registration_images.init_container, null)
     velero_aws_plugin_image_location           = try(var.registration_images.velero_aws_plugin, null)
     velero_image_location                      = try(var.registration_images.velero, null)
-    velero_kubevirt_plugin_image_location      = try(var.registration_images.velero_kubevirt_plugin, null)
     velero_openshift_plugin_image_location     = try(var.registration_images.velero_openshift_plugin, null)
     upgrade_mode                               = var.upgrade_mode
   }
@@ -1191,7 +1190,7 @@ resource "ibm_backup_recovery_protection_group" "protection_group" {
     exclude_object_ids                       = each.value.exclude_object_ids != null ? each.value.exclude_object_ids : []
     label_ids                                = each.value.label_ids
     exclude_label_ids                        = each.value.exclude_label_ids
-    source_id                                = (each.value.label_names != null || each.value.exclude_label_names != null) ? tonumber(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1]) : null
+    source_id                                = (length(coalesce(each.value.label_names, [])) > 0 || length(coalesce(each.value.exclude_label_names, [])) > 0) ? try(tonumber(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1]), each.value.source_id) : each.value.source_id
     cluster_scoped_resource_inclusion_policy = each.value.cluster_scoped_resource_inclusion_policy
 
     dynamic "label_names" {
@@ -1769,6 +1768,62 @@ resource "ibm_backup_recovery" "recover_snapshot" {
 
               recovery_target_config {
                 recover_to_new_source = kubernetes_target_params.value.recover_to_new_source
+
+                dynamic "new_source_config" {
+                  for_each = kubernetes_target_params.value.recover_to_new_source && kubernetes_target_params.value.new_source_id != null ? [kubernetes_target_params.value.new_source_id] : []
+                  content {
+                    source {
+                      id = new_source_config.value
+                    }
+                  }
+                }
+              }
+
+              dynamic "rename_recovered_namespaces_params" {
+                for_each = kubernetes_target_params.value.rename_recovered_namespaces_params != null ? [kubernetes_target_params.value.rename_recovered_namespaces_params] : []
+                content {
+                  prefix = rename_recovered_namespaces_params.value.prefix
+                  suffix = rename_recovered_namespaces_params.value.suffix
+                }
+              }
+
+              dynamic "recover_cluster_scoped_resources" {
+                for_each = kubernetes_target_params.value.recover_cluster_scoped_resources != null ? [kubernetes_target_params.value.recover_cluster_scoped_resources] : []
+                content {
+                  snapshot_id = recover_cluster_scoped_resources.value.snapshot_id
+
+                  dynamic "included_cluster_scoped_resources" {
+                    for_each = recover_cluster_scoped_resources.value.included_cluster_scoped_resources != null ? [recover_cluster_scoped_resources.value.included_cluster_scoped_resources] : []
+                    content {
+                      dynamic "selected_resources" {
+                        for_each = included_cluster_scoped_resources.value.selected_resources != null ? included_cluster_scoped_resources.value.selected_resources : []
+                        content {
+                          api_group         = selected_resources.value.api_group
+                          is_cluster_scoped = selected_resources.value.is_cluster_scoped
+                          kind              = selected_resources.value.kind
+                          name              = selected_resources.value.name
+                          version           = selected_resources.value.version
+                        }
+                      }
+                    }
+                  }
+
+                  dynamic "excluded_cluster_scoped_resources" {
+                    for_each = recover_cluster_scoped_resources.value.excluded_cluster_scoped_resources != null ? [recover_cluster_scoped_resources.value.excluded_cluster_scoped_resources] : []
+                    content {
+                      dynamic "selected_resources" {
+                        for_each = excluded_cluster_scoped_resources.value.selected_resources != null ? excluded_cluster_scoped_resources.value.selected_resources : []
+                        content {
+                          api_group         = selected_resources.value.api_group
+                          is_cluster_scoped = selected_resources.value.is_cluster_scoped
+                          kind              = selected_resources.value.kind
+                          name              = selected_resources.value.name
+                          version           = selected_resources.value.version
+                        }
+                      }
+                    }
+                  }
+                }
               }
 
               dynamic "objects" {

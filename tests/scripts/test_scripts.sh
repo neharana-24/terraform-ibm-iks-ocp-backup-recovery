@@ -521,6 +521,51 @@ unset IBMCLOUD_API_KEY
 assert_eq "wait_for_backup_run auto-protect discovery exits 0" "0" "$rc"
 assert_eq "wait_for_backup_run auto-protect discovery snapshot_id" "snap-ap-001" "$(echo "$wait_out" | jq -r '.snapshot_id')"
 assert_eq "wait_for_backup_run auto-protect discovery pg_id" "111:222:333" "$(echo "$wait_out" | jq -r '.protection_group_id')"
+
+# 8c. Fallback discovery via /v2/data-protect/protection-groups?environments=kKubernetes...
+#     matching kubernetesParams.sourceId + transient HTTP 503 retry on first runs poll
+POLL_COUNT_FILE="$MOCK_DIR/poll_count"
+echo "0" > "$POLL_COUNT_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/sources/registrations/29999"*)
+    printf '{"kubernetesParams":{}}\n200' ;;
+  *"/protection-groups?environments=kKubernetes&isDeleted=false&isActive=true"*)
+    printf '{"protectionGroups":[{"id":"444:555:666","name":"AutoProtectK8s-29999","kubernetesParams":{"sourceId":29999}}]}\n200' ;;
+  *"/protection-groups/444:555:666/runs"*)
+    c=\$(cat "$POLL_COUNT_FILE")
+    c=\$((c + 1))
+    echo "\$c" > "$POLL_COUNT_FILE"
+    if [[ "\$c" -eq 1 ]]; then
+      printf '{"error":"temporary unavailable"}\n503'
+    else
+      printf '{"runs":[{"id":"run-100","localBackupInfo":{"status":"Succeeded","snapshotInfo":{"snapshotId":"snap-ap-fallback-002"}}}]}\n200'
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" BRS_SOURCE_ID="29999" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run fallback PG discovery + 503 retry exits 0" "0" "$rc"
+assert_eq "wait_for_backup_run fallback snapshot_id" "snap-ap-fallback-002" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+assert_eq "wait_for_backup_run fallback pg_id" "444:555:666" "$(echo "$wait_out" | jq -r '.protection_group_id')"
+assert_eq "wait_for_backup_run retried after 503" "2" "$(cat "$POLL_COUNT_FILE")"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################

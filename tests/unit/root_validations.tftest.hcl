@@ -339,3 +339,97 @@ run "invalid_upgrade_mode_fails" {
 
   expect_failures = [var.upgrade_mode]
 }
+
+run "upgrade_mode_with_registration_images_fails" {
+  command = plan
+
+  variables {
+    upgrade_mode = "kAlwaysAsk"
+    registration_images = {
+      data_mover = "icr.io/ext/brs/cohesity-datamover:7.3.13"
+    }
+  }
+
+  expect_failures = [var.upgrade_mode]
+}
+
+run "invalid_cluster_scoped_policy_fails" {
+  command = plan
+
+  variables {
+    protection_groups = [
+      {
+        name                                     = "bad-policy-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kInvalidPolicy"
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
+run "recover_to_new_source_without_new_source_id_fails" {
+  command = plan
+
+  variables {
+    recoveries = [
+      {
+        name                 = "missing-new-source-id"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects         = [{ snapshot_id = "snap-1" }]
+          recover_namespace_params = {
+            kubernetes_target_params = {
+              recover_to_new_source = true
+            }
+          }
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.recoveries]
+}
+
+run "invalid_restore_hooks_wait_timeout_without_wait_for_ready_fails" {
+  command = plan
+
+  variables {
+    recoveries = [
+      {
+        name                 = "bad-hook"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects         = [{ snapshot_id = "snap-1" }]
+          recover_namespace_params = {
+            kubernetes_target_params = {
+              objects = [
+                {
+                  snapshot_id = "snap-1"
+                  restore_hooks = [
+                    {
+                      post_hook_error_policy = "kFail"
+                      label_selector         = [{ key = "app", value = "db" }]
+                      post_recovery_hooks = [
+                        {
+                          command           = "/bin/true"
+                          wait_for_ready    = false
+                          wait_timeout_secs = 60
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.recoveries]
+}

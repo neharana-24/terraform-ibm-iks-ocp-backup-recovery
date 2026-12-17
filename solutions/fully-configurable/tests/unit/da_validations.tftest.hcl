@@ -821,6 +821,36 @@ run "invalid_upgrade_mode_fails" {
   expect_failures = [var.upgrade_mode]
 }
 
+run "upgrade_mode_with_registration_images_fails" {
+  command = plan
+
+  variables {
+    upgrade_mode = "kAlwaysAllow"
+    registration_images = {
+      data_mover = "icr.io/ext/brs/cohesity-datamover:7.3.13"
+    }
+  }
+
+  expect_failures = [var.upgrade_mode]
+}
+
+run "invalid_cluster_scoped_policy_fails" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name                                     = "bad-policy-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kNotValid"
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
 run "v212_label_names_cluster_scoped_and_upgrade_mode" {
   command = plan
 
@@ -840,7 +870,7 @@ run "v212_label_names_cluster_scoped_and_upgrade_mode" {
   }
 
   assert {
-    condition     = var.upgrade_mode == "kAlwaysAsk" && var.approve_kubernetes_component_upgrade == true
-    error_message = "Expected DA to accept upgrade_mode = kAlwaysAsk and approve_kubernetes_component_upgrade = true."
+    condition     = contains(keys(module.protect_cluster.protection_group_ids), "v212-pg")
+    error_message = "Expected DA to wire label_names protection group 'v212-pg' into module.protect_cluster."
   }
 }

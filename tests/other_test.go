@@ -881,7 +881,6 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 				"cohesity_dataprotect_plugin": "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13",
 				"velero":                      "icr.io/ext/brs/oadp-velero:1.6.0",
 				"velero_aws_plugin":           "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0",
-				"velero_kubevirt_plugin":      "icr.io/ext/brs/oadp-velero-kubevirt-plugin:1.6.0",
 				"velero_openshift_plugin":     "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0",
 			},
 		},
@@ -991,19 +990,22 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 					"create_new_policy": false,
 				},
 			}
-		case "protection_groups":
-			vars[i].Value = []map[string]interface{}{
-				{
-					"name":             fmt.Sprintf("%s-adv-pol-pg", prefix),
-					"policy_name":      advPolicyName,
-					"delete_snapshots": true,
-					"objects": []map[string]interface{}{
-						{"name": "default"},
-					},
-				},
-			}
 		}
 	}
+	vars = append(vars, testschematic.TestSchematicTerraformVar{
+		Name:     "protection_groups",
+		DataType: "list(object)",
+		Value: []map[string]interface{}{
+			{
+				"name":             fmt.Sprintf("%s-adv-pol-pg", prefix),
+				"policy_name":      advPolicyName,
+				"delete_snapshots": true,
+				"objects": []map[string]interface{}{
+					{"name": "default"},
+				},
+			},
+		},
+	})
 	options.TerraformVars = vars
 	options.IgnoreUpdates = testhelper.Exemptions{
 		List: []string{
@@ -1113,8 +1115,13 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 		switch v.Name {
 		case "source_brs_connection_name":
 			vars[i].Value = fmt.Sprintf("%s-flt-conn", prefix)
-		case "protection_groups":
-			vars[i].Value = []map[string]interface{}{
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list(object)",
+			Value: []map[string]interface{}{
 				{
 					"name":               fmt.Sprintf("%s-adv-flt-pg", prefix),
 					"policy_name":        fmt.Sprintf("%s-test-policy", prefix),
@@ -1146,14 +1153,14 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 						{"name": "default"},
 					},
 				},
-			}
-		}
-	}
-	vars = append(vars, testschematic.TestSchematicTerraformVar{
-		Name:     "add_cluster_tags",
-		DataType: "bool",
-		Value:    "true",
-	})
+			},
+		},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "add_cluster_tags",
+			DataType: "bool",
+			Value:    "true",
+		},
+	)
 	options.TerraformVars = vars
 	options.IgnoreUpdates = testhelper.Exemptions{
 		List: []string{
@@ -1725,8 +1732,13 @@ spec:
 		switch v.Name {
 		case "source_brs_connection_name":
 			vars[i].Value = fmt.Sprintf("%s-ocpnat-conn", prefix)
-		case "protection_groups":
-			vars[i].Value = []map[string]interface{}{
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list(object)",
+			Value: []map[string]interface{}{
 				{
 					"name":             fmt.Sprintf("%s-ocpnat-pg", prefix),
 					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
@@ -1735,10 +1747,8 @@ spec:
 						{"name": sourceNS},
 					},
 				},
-			}
-		}
-	}
-	vars = append(vars,
+			},
+		},
 		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
@@ -1923,8 +1933,13 @@ spec:
 		switch v.Name {
 		case "source_brs_connection_name":
 			vars[i].Value = fmt.Sprintf("%s-rwx-conn", prefix)
-		case "protection_groups":
-			vars[i].Value = []map[string]interface{}{
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list(object)",
+			Value: []map[string]interface{}{
 				{
 					"name":                  fmt.Sprintf("%s-rwx-pg", prefix),
 					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
@@ -1934,10 +1949,8 @@ spec:
 						{"name": sourceNS},
 					},
 				},
-			}
-		}
-	}
-	vars = append(vars,
+			},
+		},
 		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
@@ -2455,8 +2468,13 @@ spec:
 		switch v.Name {
 		case "source_brs_connection_name":
 			vars[i].Value = fmt.Sprintf("%s-kms-conn", prefix)
-		case "protection_groups":
-			vars[i].Value = []map[string]interface{}{
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list(object)",
+			Value: []map[string]interface{}{
 				{
 					"name":                  fmt.Sprintf("%s-kms-pg", prefix),
 					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
@@ -2466,10 +2484,8 @@ spec:
 						{"name": sourceNS},
 					},
 				},
-			}
-		}
-	}
-	vars = append(vars,
+			},
+		},
 		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
@@ -2570,8 +2586,13 @@ metadata:
 		switch v.Name {
 		case "source_brs_connection_name":
 			vars[i].Value = fmt.Sprintf("%s-lbl-conn", prefix)
-		case "protection_groups":
-			vars[i].Value = []map[string]interface{}{
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list(object)",
+			Value: []map[string]interface{}{
 				{
 					"name":        fmt.Sprintf("%s-lbl-pg", prefix),
 					"policy_name": fmt.Sprintf("%s-test-policy", prefix),
@@ -2584,14 +2605,14 @@ metadata:
 						{"backup-skip:true"},
 					},
 				},
-			}
-		}
-	}
-	vars = append(vars, testschematic.TestSchematicTerraformVar{
-		Name:     "upgrade_mode",
-		DataType: "string",
-		Value:    "kAlwaysAsk",
-	})
+			},
+		},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "upgrade_mode",
+			DataType: "string",
+			Value:    "kAlwaysAsk",
+		},
+	)
 	options.TerraformVars = vars
 	options.IgnoreUpdates = testhelper.Exemptions{
 		List: []string{

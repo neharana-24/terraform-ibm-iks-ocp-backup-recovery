@@ -786,7 +786,6 @@ run "custom_registration_images_and_dsc_chart_uri" {
       cohesity_dataprotect_plugin = "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13"
       velero                      = "icr.io/ext/brs/oadp-velero:1.6.0"
       velero_aws_plugin           = "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0"
-      velero_kubevirt_plugin      = "icr.io/ext/brs/oadp-velero-kubevirt-plugin:1.6.0"
       velero_openshift_plugin     = "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0"
     }
   }
@@ -811,10 +810,9 @@ run "custom_registration_images_and_dsc_chart_uri" {
       ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].cohesity_dataprotect_plugin_image_location == "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13" &&
       ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_image_location == "icr.io/ext/brs/oadp-velero:1.6.0" &&
       ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_aws_plugin_image_location == "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0" &&
-      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_kubevirt_plugin_image_location == "icr.io/ext/brs/oadp-velero-kubevirt-plugin:1.6.0" &&
       ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_openshift_plugin_image_location == "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0"
     )
-    error_message = "Expected all 6 registration_images overrides to map onto source_registration.kubernetes_params."
+    error_message = "Expected all 5 configurable registration_images overrides to map onto source_registration.kubernetes_params."
   }
 }
 
@@ -1103,6 +1101,14 @@ run "point_in_time_explicit_snapshot_selection" {
 run "label_names_and_cluster_scoped_policy_v212" {
   command = plan
 
+  override_resource {
+    target          = ibm_backup_recovery_source_registration.source_registration
+    override_during = plan
+    values = {
+      id = "tenant-unit-1/::90001"
+    }
+  }
+
   variables {
     enable_auto_protect = false
     protection_groups = [
@@ -1111,7 +1117,8 @@ run "label_names_and_cluster_scoped_policy_v212" {
         policy_name                              = "Basic"
         cluster_scoped_resource_inclusion_policy = "kDependentOnly"
         label_names = [
-          ["kubernetes.io/metadata.name:payments", "backup:true"]
+          ["kubernetes.io/metadata.name:payments", "backup:true"],
+          ["tier:critical"]
         ]
         exclude_label_names = [
           ["backup:skip"]
@@ -1123,16 +1130,27 @@ run "label_names_and_cluster_scoped_policy_v212" {
   assert {
     condition = (
       ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].cluster_scoped_resource_inclusion_policy == "kDependentOnly" &&
+      ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].source_id == 90001 &&
+      length(ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].label_names) == 2 &&
       ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].label_names[0].names == tolist(["kubernetes.io/metadata.name:payments", "backup:true"]) &&
+      ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].label_names[1].names == tolist(["tier:critical"]) &&
       ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].exclude_label_names[0].names == tolist(["backup:skip"])
     )
-    error_message = "Expected label_names, exclude_label_names, and cluster_scoped_resource_inclusion_policy to map cleanly."
+    error_message = "Expected label_names (OR groups), exclude_label_names, source_id, and cluster_scoped_resource_inclusion_policy to map cleanly."
   }
 }
 
 # 23. IBM provider v2.12.0: upgrade_mode & kubernetes_component_upgrade_action (COV-30)
 run "upgrade_mode_and_component_upgrade_action_v212" {
   command = plan
+
+  override_resource {
+    target          = ibm_backup_recovery_source_registration.source_registration
+    override_during = plan
+    values = {
+      id = "tenant-unit-1/::90001"
+    }
+  }
 
   variables {
     upgrade_mode                         = "kAlwaysAsk"
@@ -1147,13 +1165,31 @@ run "upgrade_mode_and_component_upgrade_action_v212" {
   assert {
     condition = (
       length(ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade) == 1 &&
-      ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].action == "Approve"
+      ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].action == "Approve" &&
+      ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].source_id == 90001 &&
+      ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].x_ibm_tenant_id == var.brs_tenant_id &&
+      ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].instance_id == var.brs_instance_guid &&
+      ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].region == "us-south"
     )
-    error_message = "Expected ibm_backup_recovery_kubernetes_component_upgrade_action with action = Approve."
+    error_message = "Expected ibm_backup_recovery_kubernetes_component_upgrade_action with action = Approve, source_id, tenant, and instance_id."
   }
 }
 
-# 24. IBM provider v2.12.0: pre/post recovery restore_hooks (COV-31)
+run "component_upgrade_action_disabled_by_default_v212" {
+  command = plan
+
+  variables {
+    upgrade_mode                         = "kAlwaysAsk"
+    approve_kubernetes_component_upgrade = false
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade) == 0
+    error_message = "Expected component_upgrade action to be omitted when approve_kubernetes_component_upgrade is false."
+  }
+}
+
+# 24. IBM provider v2.12.0: pre/post recovery restore_hooks, new_source_config, rename, and cluster-scoped recovery (COV-31)
 run "recovery_restore_hooks_v212" {
   command = plan
 
@@ -1179,6 +1215,24 @@ run "recovery_restore_hooks_v212" {
           recover_namespace_params = {
             target_environment = "kKubernetes"
             kubernetes_target_params = {
+              recover_to_new_source = true
+              new_source_id         = 90002
+              rename_recovered_namespaces_params = {
+                prefix = "dr-"
+              }
+              recover_cluster_scoped_resources = {
+                snapshot_id = "snap-hooks-001"
+                included_cluster_scoped_resources = {
+                  selected_resources = [
+                    {
+                      api_group         = "rbac.authorization.k8s.io"
+                      kind              = "ClusterRole"
+                      name              = "clusterroles"
+                      is_cluster_scoped = true
+                    }
+                  ]
+                }
+              }
               objects = [
                 {
                   snapshot_id = "snap-hooks-001"
@@ -1222,11 +1276,17 @@ run "recovery_restore_hooks_v212" {
 
   assert {
     condition = (
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].recovery_target_config[0].recover_to_new_source == true &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].recovery_target_config[0].new_source_config[0].source[0].id == 90002 &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].rename_recovered_namespaces_params[0].prefix == "dr-" &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].recover_cluster_scoped_resources[0].included_cluster_scoped_resources[0].selected_resources[0].kind == "ClusterRole" &&
       ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].name == "db-restore-hook" &&
       ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].post_hook_error_policy == "kFail" &&
-      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].pre_recovery_hooks[0].container_name == "pre-init" &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].label_selector[0].key == "app" &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].pre_recovery_hooks[0].container_image == "registry.access.redhat.com/ubi9/ubi-minimal:latest" &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].pre_recovery_hooks[0].volume_mounts[0].mount_path == "/data" &&
       ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].post_recovery_hooks[0].wait_for_ready == true
     )
-    error_message = "Expected 7.3.13 pre_recovery_hooks and post_recovery_hooks to map cleanly onto recover_snapshot."
+    error_message = "Expected 7.3.13 restore_hooks, new_source_config, rename_recovered_namespaces_params, and recover_cluster_scoped_resources to map cleanly onto recover_snapshot."
   }
 }

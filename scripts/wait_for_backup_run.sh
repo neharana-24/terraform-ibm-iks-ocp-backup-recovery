@@ -80,6 +80,13 @@ call_api() {
     return 0
   fi
 
+  # Treat transient gateway / rate-limit errors as retryable during polling.
+  if [[ "$http_code" -eq 429 || "$http_code" -eq 502 || "$http_code" -eq 503 || "$http_code" -eq 504 ]]; then
+    echo "API Error: Received transient HTTP $http_code from $path — will retry" >&2
+    echo "__HTTP_RETRY__"
+    return 0
+  fi
+
   if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
     echo "API Error: Received HTTP $http_code from $path" >&2
     echo "Response Body: $body" >&2
@@ -112,12 +119,12 @@ latest_snapshot_id() {
         # Run-level replication info - only if Succeeded
         (.replicationInfo?.replicationTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
 
-        # Direct snapshot locations (for local backups)
-        .localBackupInfo?.snapshotInfo?.snapshotId,
+        # Direct snapshot locations (for local backups) - only if Succeeded
+        (.localBackupInfo? | select(.status == "Succeeded" or .snapshotInfo?.status == "Succeeded") | .snapshotInfo?.snapshotId),
 
         # Nested in run instances
         (.localBackupInfo?.runInstances[]? | (
-          .snapshotInfo?.snapshotId,
+          (select(.status == "Succeeded" or .snapshotInfo?.status == "Succeeded") | .snapshotInfo?.snapshotId),
           (.archivalInfo?.archivalTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
           (.replicationInfo?.replicationTargetResults[]? | select(.status == "Succeeded") | .snapshotId)
         ))
@@ -157,7 +164,9 @@ get_run_status() {
 }
 
 main() {
-  local debug_file="/tmp/backup_poll_debug_${PROTECTION_GROUP_ID##*:}.log"
+  local debug_suffix="${PROTECTION_GROUP_ID##*:}"
+  debug_suffix="${debug_suffix:-${BRS_SOURCE_ID:-$$}}"
+  local debug_file="/tmp/backup_poll_debug_${debug_suffix}.log"
 
   # Create debug file immediately and make it writable (owner only for security)
   touch "$debug_file" 2>/dev/null || debug_file="/tmp/backup_poll_debug_$$.log"
@@ -221,17 +230,20 @@ main() {
       echo "Discovering auto-protect protection group for source ${BRS_SOURCE_ID}..." | tee -a "$debug_file" >&2
       local reg_resp discovered_id=""
       reg_resp=$(call_api "GET" "/v2/data-protect/sources/registrations/${BRS_SOURCE_ID}")
-      if [[ "$reg_resp" != "__HTTP_000__" && "$reg_resp" != "__HTTP_404__" ]]; then
+      if [[ "$reg_resp" != "__HTTP_000__" && "$reg_resp" != "__HTTP_404__" && "$reg_resp" != "__HTTP_RETRY__" ]]; then
         discovered_id=$(echo "$reg_resp" | jq -r '.kubernetesParams.autoProtectConfig.protectionGroupId // empty' 2>/dev/null || true)
       fi
       if [[ -z "$discovered_id" ]]; then
         local pg_list_resp
-        pg_list_resp=$(call_api "GET" "/v2/data-protect/protection-groups?environments=kKubernetes")
-        if [[ "$pg_list_resp" != "__HTTP_000__" && "$pg_list_resp" != "__HTTP_404__" ]]; then
+        pg_list_resp=$(call_api "GET" "/v2/data-protect/protection-groups?environments=kKubernetes&isDeleted=false&isActive=true")
+        if [[ "$pg_list_resp" != "__HTTP_000__" && "$pg_list_resp" != "__HTTP_404__" && "$pg_list_resp" != "__HTTP_RETRY__" ]]; then
           discovered_id=$(echo "$pg_list_resp" | jq -r --arg sid "${BRS_SOURCE_ID}" '
             (.protectionGroups // [])[]
             | select((.name // "" | startswith("AutoProtectK8s"))
-              and ((.kubernetesParams.objects // []) | any((.id | tostring) == $sid)))
+              and (
+                ((.kubernetesParams.sourceId // "") | tostring) == $sid
+                or ((.kubernetesParams.objects // []) | any((.id | tostring) == $sid))
+              ))
             | .id // empty
           ' 2>/dev/null | head -n 1 || true)
         fi
@@ -255,8 +267,8 @@ main() {
 
     echo "API call completed, response length: ${#run_response} chars" | tee -a "$debug_file" >&2
 
-    if [[ "$run_response" == "__HTTP_000__" ]]; then
-      echo "BRS endpoint unreachable (HTTP 000), waiting ${POLL_INTERVAL_SECONDS}s before retry..." | tee -a "$debug_file" >&2
+    if [[ "$run_response" == "__HTTP_000__" || "$run_response" == "__HTTP_RETRY__" ]]; then
+      echo "BRS endpoint transient error (${run_response}), waiting ${POLL_INTERVAL_SECONDS}s before retry..." | tee -a "$debug_file" >&2
     elif [[ "$run_response" != "__HTTP_404__" ]]; then
       # Debug: Write full response to file
       echo "=== Poll at $(date) ===" | tee -a "$debug_file" >&2
