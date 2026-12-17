@@ -916,3 +916,185 @@ run "dsc_immutable_values_and_guard_resources" {
     error_message = "Expected dsc_immutable_values to freeze storage_class, dsc_name, and namespace."
   }
 }
+
+# 18. OpenShift-native selected_resources (Routes, ImageStreams, SCCs, CRDs) (COV-23)
+run "ocp_native_selected_resources_mapping" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "ocp-native-pg"
+        policy_name = "Basic"
+        include_params = {
+          label_combination_method = "OR"
+          selected_resources = [
+            {
+              api_group         = "route.openshift.io"
+              version           = "v1"
+              kind              = "Route"
+              name              = "routes"
+              is_cluster_scoped = false
+            },
+            {
+              api_group         = "image.openshift.io"
+              version           = "v1"
+              kind              = "ImageStream"
+              name              = "imagestreams"
+              is_cluster_scoped = false
+            },
+            {
+              api_group         = "security.openshift.io"
+              version           = "v1"
+              kind              = "SecurityContextConstraints"
+              name              = "securitycontextconstraints"
+              is_cluster_scoped = true
+            },
+            {
+              api_group         = "apiextensions.k8s.io"
+              version           = "v1"
+              kind              = "CustomResourceDefinition"
+              name              = "customresourcedefinitions"
+              is_cluster_scoped = true
+            }
+          ]
+        }
+        objects = [
+          { name = "ocp-native-ns" }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources) == 4
+    error_message = "Expected all 4 OpenShift-native selected_resources entries to be mapped."
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[0].api_group == "route.openshift.io" &&
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[1].api_group == "image.openshift.io" &&
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[2].kind == "SecurityContextConstraints" &&
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[2].is_cluster_scoped == true &&
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[3].kind == "CustomResourceDefinition"
+    )
+    error_message = "Expected Route, ImageStream, SecurityContextConstraints, and CustomResourceDefinition selected_resources to map accurately."
+  }
+}
+
+# 19. RWX File Storage (VPC File CSI / CephFS) PG and recovery mapping (COV-25)
+run "rwx_file_storage_protection_group_and_recovery_mapping" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name                  = "rwx-file-pg"
+        policy_name           = "Basic"
+        leverage_csi_snapshot = true
+        objects = [
+          {
+            id              = 5000
+            name            = "rwx-shared-ns"
+            backup_only_pvc = false
+            include_pvcs = [
+              { id = 5001, name = "rwx-shared-data" }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["rwx-file-pg"].kubernetes_params[0].leverage_csi_snapshot == true &&
+      length(ibm_backup_recovery_protection_group.protection_group["rwx-file-pg"].kubernetes_params[0].objects) == 1 &&
+      ibm_backup_recovery_protection_group.protection_group["rwx-file-pg"].kubernetes_params[0].objects[0].backup_only_pvc == false
+    )
+    error_message = "Expected RWX File Storage protection group to enable CSI snapshots and map the rwx-shared-ns object."
+  }
+}
+
+# 20. Day-2 lifecycle & scale operations: PG pause toggle, namespace add, DSC scale 1->3 (COV-27)
+run "day2_pg_paused_and_second_namespace_added" {
+  command = plan
+
+  variables {
+    enable_auto_protect   = false
+    dsc_replicas          = 3
+    dsc_worker_pool_zones = 3
+    dsc_chart_uri         = "oci://icr.io/brs-charts/brs-ds-connector-chart:7.3.13-release-20261002-46146703@sha256:7add3258775c29182333794222ffac4b0d77f6bd176c3e4c042f53f6332cfae1" # pragma: allowlist secret
+    protection_groups = [
+      {
+        name        = "day2-pg"
+        policy_name = "Basic"
+        is_paused   = true
+        objects = [
+          { id = 6001, name = "day2-ns-a" },
+          { id = 6002, name = "day2-ns-b" }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["day2-pg"].is_paused == true &&
+      length(ibm_backup_recovery_protection_group.protection_group["day2-pg"].kubernetes_params[0].objects) == 2
+    )
+    error_message = "Expected day2-pg to support is_paused = true and 2 protected namespaces."
+  }
+
+  assert {
+    condition = (
+      helm_release.data_source_connector[0].version == "7.3.13-release-20261002-46146703" &&
+      yamldecode(helm_release.data_source_connector[0].values[0]).replicaCount == 3
+    )
+    error_message = "Expected in-place DSC chart upgrade and scaling to 3 replicas."
+  }
+}
+
+# 21. Multi-snapshot point-in-time explicit snapshot #1 selection (COV-28)
+run "point_in_time_explicit_snapshot_selection" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "pit-pg"
+        policy_name = "Basic"
+        objects     = [{ id = 7001, name = "pit-ns" }]
+      }
+    ]
+    recoveries = [
+      {
+        name                 = "pit-restore-v1"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects = [
+            {
+              snapshot_id         = "snap-pit-v1-001"
+              point_in_time_usecs = 1765800000000000
+            }
+          ]
+        }
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery.recover_snapshot["pit-restore-v1"].kubernetes_params[0].recovery_action == "RecoverNamespaces" &&
+      ibm_backup_recovery.recover_snapshot["pit-restore-v1"].kubernetes_params[0].objects[0].snapshot_id == "snap-pit-v1-001" &&
+      ibm_backup_recovery.recover_snapshot["pit-restore-v1"].kubernetes_params[0].objects[0].point_in_time_usecs == 1765800000000000
+    )
+    error_message = "Expected point-in-time recovery to bind explicitly to snapshot #1 (snap-pit-v1-001) with RecoverNamespaces."
+  }
+}

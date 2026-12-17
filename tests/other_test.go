@@ -3,6 +3,7 @@ package test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gruntwork-io/terratest/modules/files"
 	"github.com/gruntwork-io/terratest/modules/random"
 	"github.com/gruntwork-io/terratest/modules/terraform"
 	"github.com/stretchr/testify/assert"
@@ -1479,6 +1481,1029 @@ func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
 			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
 			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
 		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableOCPNativeWorkloads deploys OpenShift-native resources
+// (Route, ImageStream, custom SecurityContextConstraints + RoleBinding, and a
+// custom CRD + Widget CR) onto a ROKS cluster, runs full backup and same-cluster
+// recovery via the DA, and verifies all restored resources and Pod readiness
+// inside the restored namespace via kubectl (COV-23).
+func TestRunFullyConfigurableOCPNativeWorkloads(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-nat-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	sourceNS := fmt.Sprintf("%s-ocp-native", prefix)
+	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
+	sccName := fmt.Sprintf("%s-restricted-scc", prefix)
+	const crdName = "widgets.test.brs.ibm.com"
+
+	// 1. Seed cluster-scoped CRD + custom SCC first so the namespaced Widget CR
+	//    and RoleBinding can reference them immediately.
+	clusterScopedManifest := fmt.Sprintf(`apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: %s
+spec:
+  group: test.brs.ibm.com
+  names:
+    kind: Widget
+    listKind: WidgetList
+    plural: widgets
+    singular: widget
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                payload:
+                  type: string
+---
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: %s
+allowHostDirVolumePlugin: false
+allowHostIPC: false
+allowHostNetwork: false
+allowHostPID: false
+allowHostPorts: false
+allowPrivilegeEscalation: false
+allowPrivilegedContainer: false
+fsGroup:
+  type: MustRunAs
+readOnlyRootFilesystem: true
+requiredDropCapabilities:
+  - ALL
+runAsUser:
+  type: MustRunAsRange
+seLinuxContext:
+  type: MustRunAs
+volumes:
+  - configMap
+  - emptyDir
+  - projected
+  - secret
+`, crdName, sccName)
+
+	applyClusterCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyClusterCmd.Stdin = strings.NewReader(clusterScopedManifest)
+	out, err := applyClusterCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to apply cluster-scoped CRD/SCC: %s", string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "scc", sccName, "--ignore-not-found").Run()          // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "crd", crdName, "--ignore-not-found").Run()          // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+	}()
+
+	// Wait for the CRD to be established before creating the Widget CR.
+	waitCRDCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "wait", "--for=condition=Established", fmt.Sprintf("crd/%s", crdName), "--timeout=60s") // #nosec G204
+	out, err = waitCRDCmd.CombinedOutput()
+	require.NoError(t, err, "CRD %s did not become Established: %s", crdName, string(out))
+
+	// 2. Seed namespaced OpenShift-native workload (ServiceAccount + SCC Role/RoleBinding,
+	//    Deployment, Service, auto-host edge TLS Route, ImageStream, and Widget CR).
+	namespacedManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ocp-web-sa
+  namespace: %[1]s
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: use-custom-scc
+  namespace: %[1]s
+rules:
+  - apiGroups: ["security.openshift.io"]
+    resources: ["securitycontextconstraints"]
+    resourceNames: ["%[2]s"]
+    verbs: ["use"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: use-custom-scc
+  namespace: %[1]s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: use-custom-scc
+subjects:
+  - kind: ServiceAccount
+    name: ocp-web-sa
+    namespace: %[1]s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ocp-web
+  namespace: %[1]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ocp-web
+  template:
+    metadata:
+      labels:
+        app: ocp-web
+    spec:
+      serviceAccountName: ocp-web-sa
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command: ["/bin/sh", "-c", "sleep infinity"]
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ocp-web
+  namespace: %[1]s
+spec:
+  selector:
+    app: ocp-web
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: ocp-web
+  namespace: %[1]s
+spec:
+  to:
+    kind: Service
+    name: ocp-web
+  port:
+    targetPort: 8080
+  tls:
+    termination: edge
+---
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: ocp-web-is
+  namespace: %[1]s
+spec:
+  tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: registry.access.redhat.com/ubi9/ubi-minimal:latest
+---
+apiVersion: test.brs.ibm.com/v1alpha1
+kind: Widget
+metadata:
+  name: sample-widget
+  namespace: %[1]s
+spec:
+  payload: cov-23-preserved
+`, sourceNS, sccName)
+
+	applyNSCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyNSCmd.Stdin = strings.NewReader(namespacedManifest)
+	out, err = applyNSCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed OpenShift-native workload in %s: %s", sourceNS, string(out))
+
+	rolloutCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/ocp-web", "--timeout=300s") // #nosec G204
+	out, err = rolloutCmd.CombinedOutput()
+	require.NoError(t, err, "Source ocp-web deployment did not become ready: %s", string(out))
+
+	srcHostBytes, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read source Route host: %s", string(srcHostBytes))
+	sourceRouteHost := strings.TrimSpace(string(srcHostBytes))
+	require.NotEmpty(t, sourceRouteHost, "Expected source OpenShift Route to have an admitted ingress host")
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-ocpnat",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-ocpnat-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":             fmt.Sprintf("%s-ocpnat-pg", prefix),
+					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
+					"delete_snapshots": true,
+					"objects": []map[string]interface{}{
+						{"name": sourceNS},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	// Verify restored OpenShift-native resources before Schematics destroys the stack.
+	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+		// 1. Restored Pod reaches Ready (proves velero-plugin-for-openshift remapped SCC UID ranges).
+		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=ocp-web", "--timeout=300s").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("restored ocp-web pod did not become Ready in %s: %w (%s)", restoredNS, err, string(out))
+		}
+		// 2. Restored Route is admitted with a distinct host (no HostAlreadyClaimed collision).
+		hostOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed to get restored Route in %s: %w (%s)", restoredNS, err, string(hostOut))
+		}
+		restoredHost := strings.TrimSpace(string(hostOut))
+		if restoredHost == "" || restoredHost == sourceRouteHost {
+			return fmt.Errorf("expected restored Route host in %s to be non-empty and distinct from %q, got %q", restoredNS, sourceRouteHost, restoredHost)
+		}
+		// 3. Restored ImageStream preserves the 'latest' tag.
+		isOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "imagestream", "ocp-web-is", "-o", "jsonpath={.spec.tags[0].name}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(isOut)) != "latest" {
+			return fmt.Errorf("expected restored ImageStream tag 'latest' in %s, got %q (err=%v)", restoredNS, string(isOut), err)
+		}
+		// 4. Restored RoleBinding referencing custom SCC exists.
+		if rbOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "rolebinding", "use-custom-scc").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("expected restored RoleBinding use-custom-scc in %s: %w (%s)", restoredNS, err, string(rbOut))
+		}
+		// 5. Restored custom Widget CR preserves its spec.payload.
+		crOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "widget", "sample-widget", "-o", "jsonpath={.spec.payload}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(crOut)) != "cov-23-preserved" {
+			return fmt.Errorf("expected restored Widget CR payload 'cov-23-preserved' in %s, got %q (err=%v)", restoredNS, string(crOut), err)
+		}
+		return nil
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableRWXFileStorage deploys a 2-replica workload sharing a
+// ReadWriteMany (RWX) PVC backed by VPC File CSI (ibmc-vpc-file-*) or ODF/CephFS
+// (ocs-storagecluster-cephfs), runs full backup and same-cluster recovery via
+// the DA, and verifies the restored PVC binds as ReadWriteMany and preserves
+// the shared marker file across replicas (COV-25).
+func TestRunFullyConfigurableRWXFileStorage(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-rwx-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	// Detect an available RWX storage class (VPC File CSI or ODF/CephFS).
+	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "storageclass", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to list storage classes: %s", string(scOut))
+	installedSCs := map[string]bool{}
+	for _, sc := range strings.Fields(string(scOut)) {
+		installedSCs[sc] = true
+	}
+	var rwxStorageClass string
+	for _, candidate := range []string{
+		"ibmc-vpc-file-dp2",
+		"ibmc-vpc-file-500-iops",
+		"ibmc-vpc-file-1000-iops",
+		"ibmc-vpc-file-min-iops",
+		"ocs-storagecluster-cephfs",
+	} {
+		if installedSCs[candidate] {
+			rwxStorageClass = candidate
+			break
+		}
+	}
+	if rwxStorageClass == "" {
+		t.Skipf("Skipping RWX File Storage test: no VPC File CSI or CephFS RWX storage class found (installed: %s)", string(scOut))
+	}
+	t.Logf("Using RWX storage class: %s", rwxStorageClass)
+
+	sourceNS := fmt.Sprintf("%s-rwx-ns", prefix)
+	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
+	const markerValue = "cov-25-rwx-data-intact"
+
+	rwxManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rwx-shared-data
+  namespace: %[1]s
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: %[2]s
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rwx-writer
+  namespace: %[1]s
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: rwx-writer
+  template:
+    metadata:
+      labels:
+        app: rwx-writer
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: writer
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command:
+            - /bin/sh
+            - -c
+            - "echo '%[3]s' > /shared/cov-25-rwx.txt && sleep infinity"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: shared-vol
+              mountPath: /shared
+      volumes:
+        - name: shared-vol
+          persistentVolumeClaim:
+            claimName: rwx-shared-data
+`, sourceNS, rwxStorageClass, markerValue)
+
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(rwxManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed RWX File Storage workload in %s: %s", sourceNS, string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+	}()
+
+	rolloutCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s") // #nosec G204
+	out, err = rolloutCmd.CombinedOutput()
+	require.NoError(t, err, "Source 2-replica rwx-writer deployment did not become ready: %s", string(out))
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-rwx",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-rwx-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":                  fmt.Sprintf("%s-rwx-pg", prefix),
+					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
+					"leverage_csi_snapshot": true,
+					"delete_snapshots":      true,
+					"objects": []map[string]interface{}{
+						{"name": sourceNS},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+		// 1. Verify restored PVC is Bound with ReadWriteMany access mode.
+		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
+			return fmt.Errorf("expected restored RWX PVC rwx-shared-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
+		}
+		accessMode, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.spec.accessModes[0]}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(accessMode)) != "ReadWriteMany" {
+			return fmt.Errorf("expected restored PVC accessMode ReadWriteMany in %s, got %q (err=%v)", restoredNS, string(accessMode), err)
+		}
+		// 2. Wait for restored 2-replica Deployment to become Ready.
+		if rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("restored rwx-writer deployment did not become ready in %s: %w (%s)", restoredNS, err, string(rolloutOut))
+		}
+		// 3. Verify shared RWX data file survived backup & restore intact.
+		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/rwx-writer", "--", "cat", "/shared/cov-25-rwx.txt").CombinedOutput() // #nosec G204
+		if err != nil || !strings.Contains(string(dataOut), markerValue) {
+			return fmt.Errorf("expected restored RWX marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
+		}
+		return nil
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunDay2LifecycleAndScaleOperations runs a 3-step sequential Terratest
+// against the same DA Terraform state to verify Day-2 operations without
+// destructive replacements (COV-27):
+//
+//  1. Baseline: dsc_replicas=1, pinned older chart URI, PG with [day2-a], is_paused=false.
+//  2. Day-2 mutate: in-place DSC chart upgrade (assert DSC PVC UID preserved),
+//     scale dsc_replicas 1->3, pause PG (is_paused=true), add namespace [day2-b]
+//     (assert PG ID unchanged — no force-replacement).
+//  3. Day-2 unpause & shrink: is_paused=false, remove [day2-b] back to [day2-a]
+//     (assert PG ID still unchanged).
+func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
+	t.Parallel()
+
+	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
+
+	prefix := fmt.Sprintf("ocp-d2-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"multi_zone": true,
+	})
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "cluster_resource_group_id")
+	region := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	nsA := fmt.Sprintf("%s-day2-a", prefix)
+	nsB := fmt.Sprintf("%s-day2-b", prefix)
+	for _, ns := range []string{nsA, nsB} {
+		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "create", "namespace", ns).CombinedOutput() // #nosec G204
+		require.NoError(t, err, "Failed to create namespace %s: %s", ns, string(out))
+		nsCopy := ns
+		defer func() {
+			_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", nsCopy, "--ignore-not-found").Run() // #nosec G204
+		}()
+	}
+
+	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
+	require.NoError(t, err, "Failed to copy repository to temp folder")
+	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
+
+	policyName := fmt.Sprintf("%s-day2-policy", prefix)
+	pgName := fmt.Sprintf("%s-day2-pg", prefix)
+	const (
+		chartOld = "oci://icr.io/brs-charts/brs-ds-connector-chart:7.3.13-release-20260917-27d89876@sha256:f1258dbbd953b7bc4a434aab7406e5d6430e66dea23c2f5356de537b5dd5f56e1" // pragma: allowlist secret
+		chartNew = "oci://icr.io/brs-charts/brs-ds-connector-chart:7.3.13-release-20261002-46146703@sha256:7add3258775c29182333794222ffac4b0d77f6bd176c3e4c042f53f6332cfae1"  // pragma: allowlist secret
+	)
+
+	buildVars := func(chartURI string, replicas int, zones int, isPaused bool, namespaces []string) map[string]interface{} {
+		objs := make([]map[string]interface{}, 0, len(namespaces))
+		for _, ns := range namespaces {
+			objs = append(objs, map[string]interface{}{"name": ns})
+		}
+		return map[string]interface{}{
+			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"source_cluster_id":                   clusterID,
+			"source_cluster_resource_group_id":    rgID,
+			"region":                              region,
+			"existing_brs_instance_crn":           existing_brs_instance_crn,
+			"source_brs_connection_name":          fmt.Sprintf("%s-d2-conn", prefix),
+			"source_brs_create_new_connection":    true,
+			"source_kube_type":                    "openshift",
+			"source_connection_env_type":          "kRoksVpc",
+			"brs_endpoint_type":                   "public",
+			"source_cluster_config_endpoint_type": "private",
+			"enable_auto_protect":                 false,
+			"dsc_chart_uri":                       chartURI,
+			"dsc_replicas":                        replicas,
+			"dsc_worker_pool_zones":               zones,
+			"policies": []map[string]interface{}{
+				{
+					"name":              policyName,
+					"create_new_policy": true,
+					"schedule": map[string]interface{}{
+						"unit":         "Days",
+						"day_schedule": map[string]interface{}{"frequency": 1},
+					},
+					"retention": map[string]interface{}{
+						"duration": 2,
+						"unit":     "Days",
+					},
+				},
+			},
+			"protection_groups": []map[string]interface{}{
+				{
+					"name":             pgName,
+					"policy_name":      policyName,
+					"is_paused":        isPaused,
+					"delete_snapshots": true,
+					"objects":          objs,
+				},
+			},
+		}
+	}
+
+	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+		TerraformDir: daDir,
+		Vars:         buildVars(chartOld, 1, 1, false, []string{nsA}),
+	})
+	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+
+	// Step 1: Baseline apply (dsc_replicas=1, older chart, [nsA], is_paused=false)
+	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
+
+	pgIDsStep1 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	pgID1 := pgIDsStep1[pgName]
+	require.NotEmpty(t, pgID1, "Expected protection_group_ids[%s] after Step 1", pgName)
+
+	pvcUIDBytes1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "-o", "jsonpath={.items[0].metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read DSC PVC UID after Step 1: %s", string(pvcUIDBytes1))
+	pvcUID1 := strings.TrimSpace(string(pvcUIDBytes1))
+	require.NotEmpty(t, pvcUID1, "Expected non-empty DSC PVC UID after Step 1")
+
+	// Step 2: In-place DSC chart upgrade + scale 1->3 + pause PG + add nsB
+	tfOpts.Vars = buildVars(chartNew, 3, 3, true, []string{nsA, nsB})
+	terraform.ApplyContext(t, context.Background(), tfOpts)
+
+	pgIDsStep2 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	assert.Equal(t, pgID1, pgIDsStep2[pgName], "Expected PG ID to remain unchanged (in-place update) after pausing and adding namespace")
+
+	pvcUIDBytes2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "-o", "jsonpath={.items[0].metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read DSC PVC UID after Step 2: %s", string(pvcUIDBytes2))
+	assert.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDBytes2)), "Expected DSC PVC UID to survive in-place Helm upgrade without PVC loss")
+
+	// Step 3: Unpause PG + remove nsB back to [nsA]
+	tfOpts.Vars = buildVars(chartNew, 3, 3, false, []string{nsA})
+	terraform.ApplyContext(t, context.Background(), tfOpts)
+
+	pgIDsStep3 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	assert.Equal(t, pgID1, pgIDsStep3[pgName], "Expected PG ID to remain unchanged after unpausing and removing namespace")
+}
+
+// TestRunMultiSnapshotPointInTimeRecovery runs 2 sequential backups on a
+// stateful ROKS workload (mutating data between backup #1 and backup #2),
+// verifies incremental backup #2 produces a distinct snapshot, restores
+// specifically from snapshot #1 into prefix "pit-v1-", and asserts that the
+// restored volume contains the original v1 data (point-in-time fidelity) (COV-28).
+func TestRunMultiSnapshotPointInTimeRecovery(t *testing.T) {
+	t.Parallel()
+
+	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
+
+	prefix := fmt.Sprintf("ocp-pit-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "cluster_resource_group_id")
+	region := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	sourceNS := fmt.Sprintf("%s-pit-ns", prefix)
+	restoredNS := fmt.Sprintf("pit-v1-%s", sourceNS)
+	const (
+		v1Marker = "v1-initial-state"
+		v2Marker = "v2-mutated-state"
+	)
+
+	pitManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pit-data
+  namespace: %[1]s
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pit-app
+  namespace: %[1]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pit-app
+  template:
+    metadata:
+      labels:
+        app: pit-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command:
+            - /bin/sh
+            - -c
+            - "if [ ! -f /data/version.txt ]; then echo '%[2]s' > /data/version.txt; fi && sleep infinity"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: pit-data
+`, sourceNS, v1Marker)
+
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(pitManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed point-in-time workload in %s: %s", sourceNS, string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+	}()
+
+	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/pit-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Source pit-app deployment did not become ready: %s", string(out))
+
+	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
+	require.NoError(t, err, "Failed to copy repository to temp folder")
+	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
+	scriptsDir := filepath.Join(tempRepoDir, "scripts")
+
+	policyName := fmt.Sprintf("%s-pit-policy", prefix)
+	pgName := fmt.Sprintf("%s-pit-pg", prefix)
+
+	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+		TerraformDir: daDir,
+		Vars: map[string]interface{}{
+			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"source_cluster_id":                   clusterID,
+			"source_cluster_resource_group_id":    rgID,
+			"region":                              region,
+			"existing_brs_instance_crn":           existing_brs_instance_crn,
+			"source_brs_connection_name":          fmt.Sprintf("%s-pit-conn", prefix),
+			"source_brs_create_new_connection":    true,
+			"source_kube_type":                    "openshift",
+			"source_connection_env_type":          "kRoksVpc",
+			"brs_endpoint_type":                   "public",
+			"source_cluster_config_endpoint_type": "private",
+			"dsc_replicas":                        1,
+			"enable_auto_protect":                 false,
+			"deployment_mode":                     "backup_only",
+			"policies": []map[string]interface{}{
+				{
+					"name":              policyName,
+					"create_new_policy": true,
+					"schedule": map[string]interface{}{
+						"unit":         "Days",
+						"day_schedule": map[string]interface{}{"frequency": 1},
+					},
+					"retention": map[string]interface{}{
+						"duration": 2,
+						"unit":     "Days",
+					},
+				},
+			},
+			"protection_groups": []map[string]interface{}{
+				{
+					"name":             pgName,
+					"policy_name":      policyName,
+					"delete_snapshots": true,
+					"objects": []map[string]interface{}{
+						{"name": sourceNS},
+					},
+				},
+			},
+		},
+	})
+	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+
+	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
+
+	brsGUID := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_guid")
+	brsTenant := terraform.OutputContext(t, context.Background(), tfOpts, "brs_tenant_id")
+	brsCRN := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_crn")
+	pgIDs := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	pgID := pgIDs[pgName]
+	require.NotEmpty(t, pgID, "Expected protection_group_ids[%s]", pgName)
+
+	// Extract BRS region from CRN (crn:v1:bluemix:public:backup-recovery:<region>:...).
+	crnParts := strings.Split(brsCRN, ":")
+	require.GreaterOrEqual(t, len(crnParts), 6, "Unexpected BRS CRN format: %s", brsCRN)
+	brsURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com", brsGUID, crnParts[5])
+
+	runBackupAndGetSnapshot := func() string {
+		trigCmd := exec.Command(filepath.Join(scriptsDir, "trigger_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID) // #nosec G204
+		trigCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                          // pragma: allowlist secret
+		trigOut, trigErr := trigCmd.CombinedOutput()
+		require.NoError(t, trigErr, "trigger_backup_run.sh failed: %s", string(trigOut))
+
+		waitCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID, "45", "30") // #nosec G204
+		waitCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                       // pragma: allowlist secret
+		waitOut, waitErr := waitCmd.Output()
+		require.NoError(t, waitErr, "wait_for_backup_run.sh failed: %s", string(waitOut))
+
+		var res struct {
+			SnapshotID string `json:"snapshot_id"`
+		}
+		require.NoError(t, json.Unmarshal(waitOut, &res), "Failed to parse wait_for_backup_run.sh JSON: %s", string(waitOut))
+		require.NotEmpty(t, res.SnapshotID, "Expected non-empty snapshot_id")
+		return res.SnapshotID
+	}
+
+	// Backup #1 (captures v1-initial-state)
+	snapshotID1 := runBackupAndGetSnapshot()
+
+	// Mutate data on the live PVC to v2-mutated-state
+	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/pit-app", "--", "sh", "-c", fmt.Sprintf("echo '%s' > /data/version.txt", v2Marker)).CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to mutate data before incremental backup #2: %s", string(mutOut))
+
+	// Backup #2 (incremental backup capturing v2-mutated-state)
+	snapshotID2 := runBackupAndGetSnapshot()
+	require.NotEqual(t, snapshotID1, snapshotID2, "Expected incremental backup #2 to produce a distinct snapshot ID")
+
+	// Trigger point-in-time recovery specifically from Snapshot #1
+	recCmd := exec.Command(filepath.Join(scriptsDir, "trigger_recovery.sh"), brsURL, brsTenant, "public", brsGUID, pgID, snapshotID1, fmt.Sprintf("pit-v1-%s", prefix), "pit-v1-", "") // #nosec G204
+	recCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                                                                      // pragma: allowlist secret
+	recOut, err := recCmd.Output()
+	require.NoError(t, err, "trigger_recovery.sh for snapshot #1 failed: %s", string(recOut))
+	lines := strings.Split(strings.TrimSpace(string(recOut)), "\n")
+	recoveryID := strings.TrimSpace(lines[len(lines)-1])
+	require.NotEmpty(t, recoveryID, "Expected non-empty recovery_id from trigger_recovery.sh")
+
+	waitRecCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_recovery_completion.sh"), brsURL, brsTenant, "public", brsGUID, recoveryID, "30", "30") // #nosec G204
+	waitRecCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                                      // pragma: allowlist secret
+	waitRecOut, err := waitRecCmd.CombinedOutput()
+	require.NoError(t, err, "wait_for_recovery_completion.sh failed: %s", string(waitRecOut))
+
+	// Verify restored pod in pit-v1-<sourceNS> contains v1-initial-state (NOT v2-mutated-state)
+	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/pit-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Restored pit-app deployment did not become ready in %s: %s", restoredNS, string(out))
+
+	restoredData, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/pit-app", "--", "cat", "/data/version.txt").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read /data/version.txt from restored pod: %s", string(restoredData))
+	assert.Equal(t, v1Marker, strings.TrimSpace(string(restoredData)), "Expected point-in-time restore from snapshot #1 to contain v1-initial-state, not v2-mutated-state")
+}
+
+// TestRunFullyConfigurableKMSEncryptedPVCs provisions a Key Protect root key
+// and server-protect->kms IAM authorization, creates a KMS-encrypted VPC Block
+// CSI StorageClass + stateful workload on ROKS, runs full backup and same-cluster
+// recovery via the DA, and verifies the restored PVC binds using the KMS
+// StorageClass and preserves encrypted volume data (COV-26).
+func TestRunFullyConfigurableKMSEncryptedPVCs(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-kms-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"enable_kms_encryption": true,
+	})
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kmsKeyCRN := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kms_key_crn")
+	require.NotEmpty(t, kmsKeyCRN, "Expected non-empty kms_key_crn output when enable_kms_encryption = true")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	scName := fmt.Sprintf("%s-kms-block", prefix)
+	sourceNS := fmt.Sprintf("%s-kms-ns", prefix)
+	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
+	const markerValue = "cov-26-kms-intact"
+
+	kmsManifest := fmt.Sprintf(`apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: %[1]s
+provisioner: vpc.block.csi.ibm.io
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+parameters:
+  profile: 5iops-tier
+  encrypted: "true"
+  encryptionKey: "%[2]s"
+  csi.storage.k8s.io/fstype: ext4
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[3]s
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kms-secret-data
+  namespace: %[3]s
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: %[1]s
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kms-app
+  namespace: %[3]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kms-app
+  template:
+    metadata:
+      labels:
+        app: kms-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command:
+            - /bin/sh
+            - -c
+            - "echo '%[4]s' > /data/secret.txt && sleep infinity"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: kms-secret-data
+`, scName, kmsKeyCRN, sourceNS, markerValue)
+
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(kmsManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed KMS-encrypted workload in %s: %s", sourceNS, string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", scName, "--ignore-not-found").Run()  // #nosec G204
+	}()
+
+	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/kms-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Source kms-app deployment did not become ready: %s", string(out))
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-kms",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-kms-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":                  fmt.Sprintf("%s-kms-pg", prefix),
+					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
+					"leverage_csi_snapshot": true,
+					"delete_snapshots":      true,
+					"objects": []map[string]interface{}{
+						{"name": sourceNS},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
+			return fmt.Errorf("expected restored KMS PVC kms-secret-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
+		}
+		pvcSC, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(pvcSC)) != scName {
+			return fmt.Errorf("expected restored PVC storageClassName %q in %s, got %q (err=%v)", scName, restoredNS, string(pvcSC), err)
+		}
+		if rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/kms-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("restored kms-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(rolloutOut))
+		}
+		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/kms-app", "--", "cat", "/data/secret.txt").CombinedOutput() // #nosec G204
+		if err != nil || !strings.Contains(string(dataOut), markerValue) {
+			return fmt.Errorf("expected restored KMS marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
+		}
+		return nil
 	}
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
