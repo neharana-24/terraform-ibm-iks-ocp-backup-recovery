@@ -810,3 +810,37 @@ run "kms_encrypted_storage_class_mapping" {
     error_message = "Expected custom KMS StorageClass mapping (kms-block-src -> kms-block-tgt) to be encoded into recovery_trigger."
   }
 }
+
+run "invalid_upgrade_mode_fails" {
+  command = plan
+
+  variables {
+    upgrade_mode = "kInvalidMode"
+  }
+
+  expect_failures = [var.upgrade_mode]
+}
+
+run "v212_label_names_cluster_scoped_and_upgrade_mode" {
+  command = plan
+
+  variables {
+    enable_auto_protect                  = false
+    upgrade_mode                         = "kAlwaysAsk"
+    approve_kubernetes_component_upgrade = true
+    protection_groups = [
+      {
+        name                                     = "v212-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kDependentOnly"
+        label_names                              = [["kubernetes.io/metadata.name:default"]]
+        exclude_label_names                      = [["backup-skip:true"]]
+      }
+    ]
+  }
+
+  assert {
+    condition     = var.upgrade_mode == "kAlwaysAsk" && var.approve_kubernetes_component_upgrade == true
+    error_message = "Expected DA to accept upgrade_mode = kAlwaysAsk and approve_kubernetes_component_upgrade = true."
+  }
+}

@@ -329,3 +329,13 @@ run "invalid_recovery_snapshot_environment_fails" {
 
   expect_failures = [var.recoveries]
 }
+
+run "invalid_upgrade_mode_fails" {
+  command = plan
+
+  variables {
+    upgrade_mode = "kAutoMagic"
+  }
+
+  expect_failures = [var.upgrade_mode]
+}

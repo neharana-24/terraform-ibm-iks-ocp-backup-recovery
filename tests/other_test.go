@@ -2508,3 +2508,102 @@ spec:
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableLabelNamesAnd7313Features exercises IBM provider v2.12.0
+// & IBM BaaS 7.3.13 features end-to-end via the DA (COV-29, COV-30):
+//   - upgrade_mode = "kAlwaysAsk" on source registration
+//   - label_names using built-in kubernetes.io/metadata.name:<ns> (namespace-by-name protection)
+//   - exclude_label_names ("backup-skip:true")
+//   - cluster_scoped_resource_inclusion_policy = "kDependentOnly"
+func TestRunFullyConfigurableLabelNamesAnd7313Features(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-lbl-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	incNS := fmt.Sprintf("%s-lbl-inc", prefix)
+	excNS := fmt.Sprintf("%s-lbl-exc", prefix)
+
+	nsManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+  labels:
+    backup-tier: gold
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[2]s
+  labels:
+    backup-tier: gold
+    backup-skip: "true"
+`, incNS, excNS)
+
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(nsManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed labeled namespaces: %s", string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", excNS, "--ignore-not-found").Run() // #nosec G204
+	}()
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-lbl",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-lbl-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":        fmt.Sprintf("%s-lbl-pg", prefix),
+					"policy_name": fmt.Sprintf("%s-test-policy", prefix),
+					"cluster_scoped_resource_inclusion_policy": "kDependentOnly",
+					"delete_snapshots":                         true,
+					"label_names": [][]string{
+						{fmt.Sprintf("kubernetes.io/metadata.name:%s", incNS)},
+					},
+					"exclude_label_names": [][]string{
+						{"backup-skip:true"},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars, testschematic.TestSchematicTerraformVar{
+		Name:     "upgrade_mode",
+		DataType: "string",
+		Value:    "kAlwaysAsk",
+	})
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}

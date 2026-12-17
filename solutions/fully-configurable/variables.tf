@@ -260,9 +260,15 @@ variable "protection_groups" {
     # Object IDs to exclude
     exclude_object_ids = optional(list(number))
 
-    # Label-based namespace selection (2D array of label IDs)
-    label_ids         = optional(list(number))
-    exclude_label_ids = optional(list(number))
+    # Label-based namespace selection (2D arrays: inner list = AND, outer list = OR)
+    label_ids           = optional(list(list(number)))
+    exclude_label_ids   = optional(list(list(number)))
+    label_names         = optional(list(list(string)))
+    exclude_label_names = optional(list(list(string)))
+
+    # Cluster-scoped resource inclusion policy (IBM BaaS 7.3.13 / ibm >= 2.12.0)
+    # Allowed values: kIncludeAll, kExcludeAll, kDependentOnly, kGranularSelection
+    cluster_scoped_resource_inclusion_policy = optional(string)
 
     # Global label-based inclusion filter
     include_params = optional(object({
@@ -497,7 +503,25 @@ variable "registration_images" {
     init_container              = optional(string)
   })
   default     = null
-  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations."
+  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. Must not be specified when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`."
+}
+
+variable "upgrade_mode" {
+  type        = string
+  default     = null
+  description = "Controls how BRS manages upgrades of source-side Kubernetes components (Velero, DataMover, Dataprotect plugin). Allowed values: 'kManual', 'kAlwaysAsk', 'kAlwaysAllow', or null (API default 'kManual'). When set to 'kAlwaysAsk' or 'kAlwaysAllow', `registration_images` must be null."
+
+  validation {
+    condition     = var.upgrade_mode == null || contains(["kManual", "kAlwaysAsk", "kAlwaysAllow"], var.upgrade_mode)
+    error_message = "`upgrade_mode` must be null or one of 'kManual', 'kAlwaysAsk', or 'kAlwaysAllow'."
+  }
+}
+
+variable "approve_kubernetes_component_upgrade" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "When true, creates an `ibm_backup_recovery_kubernetes_component_upgrade_action` resource with `action = \"Approve\"` to approve pending Kubernetes component upgrades for sources registered with `upgrade_mode = \"kAlwaysAsk\"`."
 }
 
 variable "source_kube_type" {

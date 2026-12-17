@@ -105,3 +105,8 @@ output "brsagent_token" {
   value       = try(kubernetes_secret_v1.brsagent_token[0].data["token"], null)
   sensitive   = true
 }
+
+output "kubernetes_component_upgrade_message" {
+  description = "Result message from the Kubernetes component upgrade approval action, if `approve_kubernetes_component_upgrade` is enabled."
+  value       = try(ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].message, null)
+}

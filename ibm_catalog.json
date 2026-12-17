@@ -533,6 +533,14 @@
               }
             },
             {
+              "key": "upgrade_mode",
+              "display_name": "Kubernetes Component Upgrade Mode"
+            },
+            {
+              "key": "approve_kubernetes_component_upgrade",
+              "display_name": "Approve Kubernetes Component Upgrade"
+            },
+            {
               "key": "access_tags",
               "display_name": "Access Tags"
             },

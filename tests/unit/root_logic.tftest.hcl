@@ -833,8 +833,8 @@ run "advanced_pg_filters_and_cluster_tags" {
         abort_in_blackouts = true
         pause_in_blackouts = false
         exclude_object_ids = [999]
-        label_ids          = [101]
-        exclude_label_ids  = [202]
+        label_ids          = [[101]]
+        exclude_label_ids  = [[202]]
         include_params = {
           label_combination_method = "OR"
           label_vector = [
@@ -1096,5 +1096,137 @@ run "point_in_time_explicit_snapshot_selection" {
       ibm_backup_recovery.recover_snapshot["pit-restore-v1"].kubernetes_params[0].objects[0].point_in_time_usecs == 1765800000000000
     )
     error_message = "Expected point-in-time recovery to bind explicitly to snapshot #1 (snap-pit-v1-001) with RecoverNamespaces."
+  }
+}
+
+# 22. IBM provider v2.12.0: label_names (including kubernetes.io/metadata.name) & cluster_scoped_resource_inclusion_policy (COV-29)
+run "label_names_and_cluster_scoped_policy_v212" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name                                     = "label-names-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kDependentOnly"
+        label_names = [
+          ["kubernetes.io/metadata.name:payments", "backup:true"]
+        ]
+        exclude_label_names = [
+          ["backup:skip"]
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].cluster_scoped_resource_inclusion_policy == "kDependentOnly" &&
+      ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].label_names[0].names == tolist(["kubernetes.io/metadata.name:payments", "backup:true"]) &&
+      ibm_backup_recovery_protection_group.protection_group["label-names-pg"].kubernetes_params[0].exclude_label_names[0].names == tolist(["backup:skip"])
+    )
+    error_message = "Expected label_names, exclude_label_names, and cluster_scoped_resource_inclusion_policy to map cleanly."
+  }
+}
+
+# 23. IBM provider v2.12.0: upgrade_mode & kubernetes_component_upgrade_action (COV-30)
+run "upgrade_mode_and_component_upgrade_action_v212" {
+  command = plan
+
+  variables {
+    upgrade_mode                         = "kAlwaysAsk"
+    approve_kubernetes_component_upgrade = true
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].upgrade_mode == "kAlwaysAsk"
+    error_message = "Expected upgrade_mode = kAlwaysAsk on source_registration."
+  }
+
+  assert {
+    condition = (
+      length(ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade) == 1 &&
+      ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].action == "Approve"
+    )
+    error_message = "Expected ibm_backup_recovery_kubernetes_component_upgrade_action with action = Approve."
+  }
+}
+
+# 24. IBM provider v2.12.0: pre/post recovery restore_hooks (COV-31)
+run "recovery_restore_hooks_v212" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "hooks-pg"
+        policy_name = "Basic"
+        objects     = [{ id = 8001, name = "hooks-ns" }]
+      }
+    ]
+    recoveries = [
+      {
+        name                 = "restore-with-hooks"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects = [
+            { snapshot_id = "snap-hooks-001" }
+          ]
+          recover_namespace_params = {
+            target_environment = "kKubernetes"
+            kubernetes_target_params = {
+              objects = [
+                {
+                  snapshot_id = "snap-hooks-001"
+                  restore_hooks = [
+                    {
+                      name                           = "db-restore-hook"
+                      post_hook_error_policy         = "kFail"
+                      pre_recovery_hook_timeout_secs = 300
+                      label_selector = [
+                        { key = "app", value = "postgres" }
+                      ]
+                      pre_recovery_hooks = [
+                        {
+                          command         = "/bin/sh -c 'echo pre-restore > /data/hook.log'"
+                          container_image = "registry.access.redhat.com/ubi9/ubi-minimal:latest"
+                          container_name  = "pre-init"
+                          volume_mounts = [
+                            { name = "data", mount_path = "/data" }
+                          ]
+                        }
+                      ]
+                      post_recovery_hooks = [
+                        {
+                          command              = "/bin/sh -c 'pg_isready'"
+                          command_timeout_secs = 120
+                          container_name       = "postgres"
+                          wait_for_ready       = true
+                          wait_timeout_secs    = 300
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].name == "db-restore-hook" &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].post_hook_error_policy == "kFail" &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].pre_recovery_hooks[0].container_name == "pre-init" &&
+      ibm_backup_recovery.recover_snapshot["restore-with-hooks"].kubernetes_params[0].recover_namespace_params[0].kubernetes_target_params[0].objects[0].restore_hooks[0].post_recovery_hooks[0].wait_for_ready == true
+    )
+    error_message = "Expected 7.3.13 pre_recovery_hooks and post_recovery_hooks to map cleanly onto recover_snapshot."
   }
 }

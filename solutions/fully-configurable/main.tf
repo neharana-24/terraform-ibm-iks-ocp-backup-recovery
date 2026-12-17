@@ -224,14 +224,16 @@ module "protect_cluster" {
   brsagent_token = module.source_cluster_prep.brsagent_token
 
   # DSC Settings referenced during registration/discovery
-  dsc_chart_uri             = var.dsc_chart_uri
-  dsc_name                  = var.dsc_name
-  dsc_namespace             = var.dsc_namespace
-  datamover_service_type    = var.datamover_service_type
-  datamover_hostport_number = var.datamover_hostport_number
-  datamover_tolerations     = var.datamover_tolerations
-  registration_images       = var.registration_images
-  enable_auto_protect       = var.enable_auto_protect
+  dsc_chart_uri                        = var.dsc_chart_uri
+  dsc_name                             = var.dsc_name
+  dsc_namespace                        = var.dsc_namespace
+  datamover_service_type               = var.datamover_service_type
+  datamover_hostport_number            = var.datamover_hostport_number
+  datamover_tolerations                = var.datamover_tolerations
+  registration_images                  = var.registration_images
+  upgrade_mode                         = var.upgrade_mode
+  approve_kubernetes_component_upgrade = var.approve_kubernetes_component_upgrade
+  enable_auto_protect                  = var.enable_auto_protect
 
   # Backup Policy & Groups
   auto_protect_policy_name = var.auto_protect_policy_name
@@ -574,6 +576,7 @@ module "target_cluster_registration" {
   datamover_hostport_number = var.datamover_hostport_number
   datamover_tolerations     = var.datamover_tolerations
   registration_images       = var.registration_images
+  upgrade_mode              = var.upgrade_mode
   enable_auto_protect       = false # Don't auto-protect target cluster
 
   # No protection groups for target (it's just a recovery destination)

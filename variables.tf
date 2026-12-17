@@ -547,9 +547,15 @@ variable "protection_groups" {
     # Object IDs to exclude
     exclude_object_ids = optional(list(number))
 
-    # Label-based namespace selection (2D array of label IDs)
-    label_ids         = optional(list(number))
-    exclude_label_ids = optional(list(number))
+    # Label-based namespace selection (2D arrays: inner list = AND, outer list = OR)
+    label_ids           = optional(list(list(number)))
+    exclude_label_ids   = optional(list(list(number)))
+    label_names         = optional(list(list(string)))
+    exclude_label_names = optional(list(list(string)))
+
+    # Cluster-scoped resource inclusion policy (IBM BaaS 7.3.13 / ibm provider >= 2.12.0)
+    # Allowed values: kIncludeAll, kExcludeAll, kDependentOnly, kGranularSelection
+    cluster_scoped_resource_inclusion_policy = optional(string)
 
     # Global label-based inclusion filter
     include_params = optional(object({
@@ -677,7 +683,7 @@ variable "datamover_tolerations" {
 }
 
 variable "registration_images" {
-  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations."
+  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. Must not be specified when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`."
   type = object({
     data_mover                  = optional(string)
     velero                      = optional(string)
@@ -688,6 +694,24 @@ variable "registration_images" {
     init_container              = optional(string)
   })
   default = null
+}
+
+variable "upgrade_mode" {
+  description = "Controls how BRS manages upgrades of source-side Kubernetes components (Velero, DataMover, Dataprotect plugin). Allowed values: 'kManual', 'kAlwaysAsk', 'kAlwaysAllow', or null (API default 'kManual'). When set to 'kAlwaysAsk' or 'kAlwaysAllow', `registration_images` must be null."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.upgrade_mode == null || contains(["kManual", "kAlwaysAsk", "kAlwaysAllow"], var.upgrade_mode)
+    error_message = "`upgrade_mode` must be null or one of 'kManual', 'kAlwaysAsk', or 'kAlwaysAllow'."
+  }
+}
+
+variable "approve_kubernetes_component_upgrade" {
+  description = "When true, creates an `ibm_backup_recovery_kubernetes_component_upgrade_action` resource with `action = \"Approve\"` to approve pending Kubernetes component upgrades for sources registered with `upgrade_mode = \"kAlwaysAsk\"`."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 ##############################################################################
@@ -754,6 +778,49 @@ variable "recoveries" {
         protection_group_id   = optional(string)
         protection_group_name = optional(string)
         recover_from_standby  = optional(bool, false)
+      }))
+
+      # Optional namespace recovery parameters including 7.3.13 restore_hooks
+      recover_namespace_params = optional(object({
+        target_environment = optional(string, "kKubernetes")
+        kubernetes_target_params = optional(object({
+          recover_pvcs_only                = optional(bool)
+          skip_cluster_compatibility_check = optional(bool)
+          recover_to_new_source            = optional(bool, false)
+          objects = optional(list(object({
+            snapshot_id          = string
+            point_in_time_usecs  = optional(number)
+            protection_group_id  = optional(string)
+            recover_pvcs_only    = optional(bool)
+            unbind_pvcs          = optional(bool)
+            use_instant_recovery = optional(bool)
+            restore_hooks = optional(list(object({
+              name                           = optional(string)
+              post_hook_error_policy         = string # kFail, kContinue
+              pre_recovery_hook_timeout_secs = optional(number)
+              label_selector = list(object({
+                key   = string
+                value = optional(string)
+              }))
+              pre_recovery_hooks = optional(list(object({
+                command         = string
+                container_image = string
+                container_name  = optional(string)
+                volume_mounts = optional(list(object({
+                  name       = string
+                  mount_path = string
+                })))
+              })))
+              post_recovery_hooks = optional(list(object({
+                command              = string
+                command_timeout_secs = optional(number)
+                container_name       = optional(string)
+                wait_for_ready       = optional(bool)
+                wait_timeout_secs    = optional(number)
+              })))
+            })))
+          })))
+        }))
       }))
     }))
 

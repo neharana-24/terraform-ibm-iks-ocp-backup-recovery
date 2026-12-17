@@ -798,6 +798,7 @@ resource "ibm_backup_recovery_source_registration" "source_registration" {
     velero_image_location                      = try(var.registration_images.velero, null)
     velero_kubevirt_plugin_image_location      = try(var.registration_images.velero_kubevirt_plugin, null)
     velero_openshift_plugin_image_location     = try(var.registration_images.velero_openshift_plugin, null)
+    upgrade_mode                               = var.upgrade_mode
   }
 
   lifecycle {
@@ -818,6 +819,20 @@ resource "ibm_backup_recovery_source_registration" "source_registration" {
     # runs them before the DELETE, and orphans the namespace.
     terraform_data.wait_before_helm_destroy,
   ]
+}
+
+# Approve pending Kubernetes component upgrades (Velero, DataMover, Dataprotect plugin)
+# for sources registered with upgrade_mode = "kAlwaysAsk" (IBM BaaS 7.3.13 / ibm >= 2.12.0).
+resource "ibm_backup_recovery_kubernetes_component_upgrade_action" "component_upgrade" {
+  count = local.stage_brs_registration && var.approve_kubernetes_component_upgrade ? 1 : 0
+
+  action          = "Approve"
+  source_id       = tonumber(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1])
+  x_ibm_tenant_id = var.brs_tenant_id
+  instance_id     = var.brs_instance_guid
+  region          = local.brs_instance_region
+  endpoint_type   = var.brs_endpoint_type
+  service_name    = var.brs_service_type
 }
 
 # Poll until BRS confirms the source registration is gone, before the data source
@@ -1169,13 +1184,29 @@ resource "ibm_backup_recovery_protection_group" "protection_group" {
   delete_snapshots   = each.value.delete_snapshots
 
   kubernetes_params {
-    enable_indexing       = each.value.enable_indexing
-    leverage_csi_snapshot = each.value.leverage_csi_snapshot
-    non_snapshot_backup   = each.value.non_snapshot_backup
-    volume_backup_failure = each.value.volume_backup_failure
-    exclude_object_ids    = each.value.exclude_object_ids != null ? each.value.exclude_object_ids : []
-    label_ids             = each.value.label_ids != null ? each.value.label_ids : []
-    exclude_label_ids     = each.value.exclude_label_ids != null ? each.value.exclude_label_ids : []
+    enable_indexing                          = each.value.enable_indexing
+    leverage_csi_snapshot                    = each.value.leverage_csi_snapshot
+    non_snapshot_backup                      = each.value.non_snapshot_backup
+    volume_backup_failure                    = each.value.volume_backup_failure
+    exclude_object_ids                       = each.value.exclude_object_ids != null ? each.value.exclude_object_ids : []
+    label_ids                                = each.value.label_ids
+    exclude_label_ids                        = each.value.exclude_label_ids
+    source_id                                = (each.value.label_names != null || each.value.exclude_label_names != null) ? tonumber(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1]) : null
+    cluster_scoped_resource_inclusion_policy = each.value.cluster_scoped_resource_inclusion_policy
+
+    dynamic "label_names" {
+      for_each = each.value.label_names != null ? each.value.label_names : []
+      content {
+        names = label_names.value
+      }
+    }
+
+    dynamic "exclude_label_names" {
+      for_each = each.value.exclude_label_names != null ? each.value.exclude_label_names : []
+      content {
+        names = exclude_label_names.value
+      }
+    }
 
     dynamic "objects" {
       for_each = [
@@ -1721,6 +1752,83 @@ resource "ibm_backup_recovery" "recover_snapshot" {
           protection_group_id   = objects.value.protection_group_id
           protection_group_name = objects.value.protection_group_name
           recover_from_standby  = objects.value.recover_from_standby
+        }
+      }
+
+      # Optional namespace recovery parameters including 7.3.13 restore_hooks
+      dynamic "recover_namespace_params" {
+        for_each = kubernetes_params.value.recover_namespace_params != null ? [kubernetes_params.value.recover_namespace_params] : []
+        content {
+          target_environment = recover_namespace_params.value.target_environment
+
+          dynamic "kubernetes_target_params" {
+            for_each = recover_namespace_params.value.kubernetes_target_params != null ? [recover_namespace_params.value.kubernetes_target_params] : []
+            content {
+              recover_pvcs_only                = kubernetes_target_params.value.recover_pvcs_only
+              skip_cluster_compatibility_check = kubernetes_target_params.value.skip_cluster_compatibility_check
+
+              recovery_target_config {
+                recover_to_new_source = kubernetes_target_params.value.recover_to_new_source
+              }
+
+              dynamic "objects" {
+                for_each = kubernetes_target_params.value.objects != null ? kubernetes_target_params.value.objects : []
+                content {
+                  snapshot_id          = objects.value.snapshot_id
+                  point_in_time_usecs  = objects.value.point_in_time_usecs
+                  protection_group_id  = objects.value.protection_group_id
+                  recover_pvcs_only    = objects.value.recover_pvcs_only
+                  unbind_pvcs          = objects.value.unbind_pvcs
+                  use_instant_recovery = objects.value.use_instant_recovery
+
+                  dynamic "restore_hooks" {
+                    for_each = objects.value.restore_hooks != null ? objects.value.restore_hooks : []
+                    content {
+                      name                           = restore_hooks.value.name
+                      post_hook_error_policy         = restore_hooks.value.post_hook_error_policy
+                      pre_recovery_hook_timeout_secs = restore_hooks.value.pre_recovery_hook_timeout_secs
+
+                      dynamic "label_selector" {
+                        for_each = restore_hooks.value.label_selector
+                        content {
+                          key   = label_selector.value.key
+                          value = label_selector.value.value
+                        }
+                      }
+
+                      dynamic "pre_recovery_hooks" {
+                        for_each = restore_hooks.value.pre_recovery_hooks != null ? restore_hooks.value.pre_recovery_hooks : []
+                        content {
+                          command         = pre_recovery_hooks.value.command
+                          container_image = pre_recovery_hooks.value.container_image
+                          container_name  = pre_recovery_hooks.value.container_name
+
+                          dynamic "volume_mounts" {
+                            for_each = pre_recovery_hooks.value.volume_mounts != null ? pre_recovery_hooks.value.volume_mounts : []
+                            content {
+                              name       = volume_mounts.value.name
+                              mount_path = volume_mounts.value.mount_path
+                            }
+                          }
+                        }
+                      }
+
+                      dynamic "post_recovery_hooks" {
+                        for_each = restore_hooks.value.post_recovery_hooks != null ? restore_hooks.value.post_recovery_hooks : []
+                        content {
+                          command              = post_recovery_hooks.value.command
+                          command_timeout_secs = post_recovery_hooks.value.command_timeout_secs
+                          container_name       = post_recovery_hooks.value.container_name
+                          wait_for_ready       = post_recovery_hooks.value.wait_for_ready
+                          wait_timeout_secs    = post_recovery_hooks.value.wait_timeout_secs
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
