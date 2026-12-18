@@ -1155,8 +1155,9 @@ locals {
   # Flat list of every discoverable object across all three levels, indexed by name.
   # The grouping operator (...) keeps duplicate names as a list so the map never
   # errors when the same name appears at more than one level.
-  all_flat_objects  = concat(local.cluster_protection_sources, local.namespace_protection_sources, local.workload_protection_sources)
-  object_name_to_id = { for obj in local.all_flat_objects : obj.name => obj.id... }
+  all_flat_objects     = concat(local.cluster_protection_sources, local.namespace_protection_sources, local.workload_protection_sources)
+  object_name_to_id    = { for obj in local.all_flat_objects : obj.name => obj.id... }
+  namespace_name_to_id = { for obj in local.namespace_protection_sources : obj.name => obj.id... }
 
   # Partition each protection group's `objects` into:
   #  - label_names: plain name-only entries (no `id` and no per-object overrides)
@@ -1199,7 +1200,7 @@ locals {
           o.include_params == null &&
           o.exclude_params == null &&
           length(coalesce(o.quiesce_groups, [])) == 0
-        ) && (o.id != null || try(local.object_name_to_id[o.name][0], null) != null)
+        ) && (o.id != null || try(local.namespace_name_to_id[o.name][0], null) != null)
       ]
     }
   }
@@ -1256,7 +1257,7 @@ resource "ibm_backup_recovery_protection_group" "protection_group" {
     dynamic "objects" {
       for_each = local.pg_effective_params[each.key].objects
       content {
-        id                          = objects.value.id != null ? objects.value.id : try(local.object_name_to_id[objects.value.name][0], null)
+        id                          = objects.value.id != null ? objects.value.id : try(local.namespace_name_to_id[objects.value.name][0], null)
         backup_only_pvc             = objects.value.backup_only_pvc
         fail_backup_on_hook_failure = objects.value.fail_backup_on_hook_failure
         included_resources          = objects.value.included_resources

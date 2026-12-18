@@ -143,7 +143,7 @@ func TestRunFullyConfigurableSameClusterRecovery(t *testing.T) {
 	vars = append(vars,
 		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "auto_protect_policy_name", Value: "Basic", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "auto_protect_policy_name", Value: fmt.Sprintf("%s-test-policy", prefix), DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars

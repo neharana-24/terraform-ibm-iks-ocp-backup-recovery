@@ -361,7 +361,7 @@ module "brs_s2s_auth" {
 # Uses ensure_vpe.sh so the gateway is never destroyed by terraform destroy.
 
 locals {
-  brs_vpe_subnet_ids = local.brs_vpe_active ? join(",", [for s in local.resolved_vpc_subnets : s.id]) : ""
+  brs_vpe_subnet_ids = local.brs_vpe_active ? join(",", sort([for s in local.resolved_vpc_subnets : s.id])) : ""
 }
 
 resource "terraform_data" "brs_vpe" {
@@ -631,7 +631,7 @@ data "ibm_is_security_group" "target_kube_vpeg_sg" {
 # Uses ensure_vpe.sh so the gateway is never destroyed by terraform destroy.
 
 locals {
-  target_brs_vpe_subnet_ids = local.target_brs_vpe_active ? join(",", [for s in local.target_resolved_vpc_subnets : s.id]) : ""
+  target_brs_vpe_subnet_ids = local.target_brs_vpe_active ? join(",", sort([for s in local.target_resolved_vpc_subnets : s.id])) : ""
 }
 
 resource "terraform_data" "target_brs_vpe" {

@@ -143,10 +143,15 @@ variable "deployment_mode" {
 # Backup Related
 ##############################################################
 variable "auto_protect_policy_name" {
-  description = "Name of the existing protection policy to use for auto-protect. Defaults to 'Basic', which is the out-of-the-box policy shipped with every BRS instance. Only relevant when `enable_auto_protect` is true and `deployment_mode` is 'backup_only' or 'full_backup_recovery'."
+  description = "Name of the protection policy (must match an entry in `policies`) to use for auto-protect. Defaults to 'Basic', which is the out-of-the-box policy shipped with every BRS instance. Only relevant when `enable_auto_protect` is true and `deployment_mode` is 'backup_only' or 'full_backup_recovery'."
   type        = string
   default     = "Basic"
   nullable    = false
+
+  validation {
+    condition     = !var.enable_auto_protect || contains([for p in var.policies : p.name], var.auto_protect_policy_name)
+    error_message = "When `enable_auto_protect` is true, `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = \"Basic\", create_new_policy = false }`)."
+  }
 }
 
 variable "dsc_chart_uri" {
