@@ -1157,6 +1157,52 @@ locals {
   # errors when the same name appears at more than one level.
   all_flat_objects  = concat(local.cluster_protection_sources, local.namespace_protection_sources, local.workload_protection_sources)
   object_name_to_id = { for obj in local.all_flat_objects : obj.name => obj.id... }
+
+  # Partition each protection group's `objects` into:
+  #  - label_names: plain name-only entries (no `id` and no per-object overrides)
+  #    are automatically translated to ["kubernetes.io/metadata.name:<name>"] so
+  #    BRS protects them by namespace label without binding to fragile internal
+  #    namespace object IDs (resilient to namespace delete/recreate/restore).
+  #  - objects: entries with an explicit `id` or any per-object override
+  #    (backup_only_pvc, include_pvcs, exclude_pvcs, quiesce_groups, resource or
+  #    label filters) that require `kubernetes_params.objects`.
+  pg_effective_params = {
+    for pg in var.protection_groups : pg.name => {
+      label_names = concat(
+        coalesce(pg.label_names, []),
+        [
+          for o in coalesce(pg.objects, []) : ["kubernetes.io/metadata.name:${o.name}"]
+          if o.id == null &&
+          o.name != null && o.name != "" &&
+          !coalesce(o.backup_only_pvc, false) &&
+          !coalesce(o.fail_backup_on_hook_failure, false) &&
+          length(coalesce(o.included_resources, [])) == 0 &&
+          length(coalesce(o.excluded_resources, [])) == 0 &&
+          length(coalesce(o.include_pvcs, [])) == 0 &&
+          length(coalesce(o.exclude_pvcs, [])) == 0 &&
+          o.include_params == null &&
+          o.exclude_params == null &&
+          length(coalesce(o.quiesce_groups, [])) == 0
+        ]
+      )
+      objects = [
+        for o in coalesce(pg.objects, []) : o
+        if !(
+          o.id == null &&
+          o.name != null && o.name != "" &&
+          !coalesce(o.backup_only_pvc, false) &&
+          !coalesce(o.fail_backup_on_hook_failure, false) &&
+          length(coalesce(o.included_resources, [])) == 0 &&
+          length(coalesce(o.excluded_resources, [])) == 0 &&
+          length(coalesce(o.include_pvcs, [])) == 0 &&
+          length(coalesce(o.exclude_pvcs, [])) == 0 &&
+          o.include_params == null &&
+          o.exclude_params == null &&
+          length(coalesce(o.quiesce_groups, [])) == 0
+        ) && (o.id != null || try(local.object_name_to_id[o.name][0], null) != null)
+      ]
+    }
+  }
 }
 
 ##############################################################################
@@ -1190,11 +1236,11 @@ resource "ibm_backup_recovery_protection_group" "protection_group" {
     exclude_object_ids                       = each.value.exclude_object_ids != null ? each.value.exclude_object_ids : []
     label_ids                                = each.value.label_ids
     exclude_label_ids                        = each.value.exclude_label_ids
-    source_id                                = (length(coalesce(each.value.label_names, [])) > 0 || length(coalesce(each.value.exclude_label_names, [])) > 0) ? try(tonumber(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1]), each.value.source_id) : each.value.source_id
+    source_id                                = (length(local.pg_effective_params[each.key].label_names) > 0 || length(coalesce(each.value.exclude_label_names, [])) > 0) ? try(tonumber(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1]), each.value.source_id) : each.value.source_id
     cluster_scoped_resource_inclusion_policy = each.value.cluster_scoped_resource_inclusion_policy
 
     dynamic "label_names" {
-      for_each = each.value.label_names != null ? each.value.label_names : []
+      for_each = local.pg_effective_params[each.key].label_names
       content {
         names = label_names.value
       }
@@ -1208,10 +1254,7 @@ resource "ibm_backup_recovery_protection_group" "protection_group" {
     }
 
     dynamic "objects" {
-      for_each = [
-        for o in(each.value.objects != null ? each.value.objects : []) :
-        o if o.id != null || try(local.object_name_to_id[o.name][0], null) != null
-      ]
+      for_each = local.pg_effective_params[each.key].objects
       content {
         id                          = objects.value.id != null ? objects.value.id : try(local.object_name_to_id[objects.value.name][0], null)
         backup_only_pvc             = objects.value.backup_only_pvc

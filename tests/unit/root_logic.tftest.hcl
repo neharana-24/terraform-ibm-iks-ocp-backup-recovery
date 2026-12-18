@@ -1290,3 +1290,44 @@ run "recovery_restore_hooks_v212" {
     error_message = "Expected 7.3.13 restore_hooks, new_source_config, rename_recovered_namespaces_params, and recover_cluster_scoped_resources to map cleanly onto recover_snapshot."
   }
 }
+
+# 25. Plain objects[*].name auto-translates to kubernetes.io/metadata.name:<ns> label_names while per-object overrides stay in objects
+run "plain_namespace_objects_auto_translate_to_label_names" {
+  command = plan
+
+  override_resource {
+    target          = ibm_backup_recovery_source_registration.source_registration
+    override_during = plan
+    values = {
+      id = "tenant-unit-1/::90001"
+    }
+  }
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "auto-label-pg"
+        policy_name = "Basic"
+        objects = [
+          { name = "future-ns-1" },
+          { name = "future-ns-2" },
+          { id = 8001, name = "pvc-only-ns", backup_only_pvc = true }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["auto-label-pg"].kubernetes_params[0].source_id == 90001 &&
+      length(ibm_backup_recovery_protection_group.protection_group["auto-label-pg"].kubernetes_params[0].label_names) == 2 &&
+      ibm_backup_recovery_protection_group.protection_group["auto-label-pg"].kubernetes_params[0].label_names[0].names == tolist(["kubernetes.io/metadata.name:future-ns-1"]) &&
+      ibm_backup_recovery_protection_group.protection_group["auto-label-pg"].kubernetes_params[0].label_names[1].names == tolist(["kubernetes.io/metadata.name:future-ns-2"]) &&
+      length(ibm_backup_recovery_protection_group.protection_group["auto-label-pg"].kubernetes_params[0].objects) == 1 &&
+      ibm_backup_recovery_protection_group.protection_group["auto-label-pg"].kubernetes_params[0].objects[0].id == 8001 &&
+      ibm_backup_recovery_protection_group.protection_group["auto-label-pg"].kubernetes_params[0].objects[0].backup_only_pvc == true
+    )
+    error_message = "Expected plain name-only objects to auto-translate to kubernetes.io/metadata.name label_names while per-object overrides remain in objects."
+  }
+}
