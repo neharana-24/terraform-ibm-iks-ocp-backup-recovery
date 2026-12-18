@@ -2525,27 +2525,37 @@ spec:
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
 
-// TestRunFullyConfigurableLabelNamesAnd7313Features exercises IBM provider v2.12.0
-// & IBM BaaS 7.3.13 features end-to-end via the DA (COV-29, COV-30):
+// TestRunFullyConfigurableLabelNamesAnd7313Features validates IBM provider v2.12.0
+// / IBM BaaS 7.3.13 features end-to-end (COV-29, COV-30), including full
+// namespace-by-name post-restore resilience:
 //   - upgrade_mode = "kAlwaysAsk" on source registration
 //   - label_names using built-in kubernetes.io/metadata.name:<ns> (namespace-by-name protection)
 //   - exclude_label_names ("backup-skip:true")
 //   - cluster_scoped_resource_inclusion_policy = "kDependentOnly"
+//   - Full lifecycle: Backup #1 -> delete namespace -> in-place restore (new UID) ->
+//     mutate data -> Backup #2 on the same PG without manual repoint, asserting
+//     non-zero backup stats and that incNS (not excNS) is backed up.
 func TestRunFullyConfigurableLabelNamesAnd7313Features(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
 
 	prefix := fmt.Sprintf("ocp-lbl-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "resource_group_id")
+	region := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
 	incNS := fmt.Sprintf("%s-lbl-inc", prefix)
 	excNS := fmt.Sprintf("%s-lbl-exc", prefix)
+	const (
+		v1Marker = "v1-before-delete"
+		v2Marker = "v2-after-restore"
+	)
 
 	nsManifest := fmt.Sprintf(`apiVersion: v1
 kind: Namespace
@@ -2555,47 +2565,127 @@ metadata:
     backup-tier: gold
 ---
 apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lbl-data
+  namespace: %[1]s
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lbl-app
+  namespace: %[1]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lbl-app
+  template:
+    metadata:
+      labels:
+        app: lbl-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command:
+            - /bin/sh
+            - -c
+            - "if [ ! -f /data/marker.txt ]; then echo '%[3]s' > /data/marker.txt; fi && sleep infinity"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: lbl-data
+---
+apiVersion: v1
 kind: Namespace
 metadata:
   name: %[2]s
   labels:
     backup-tier: gold
     backup-skip: "true"
-`, incNS, excNS)
+`, incNS, excNS, v1Marker)
 
 	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
 	applyCmd.Stdin = strings.NewReader(nsManifest)
 	out, err := applyCmd.CombinedOutput()
-	require.NoError(t, err, "Failed to seed labeled namespaces: %s", string(out))
+	require.NoError(t, err, "Failed to seed labeled namespaces and workload: %s", string(out))
 	defer func() {
 		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--ignore-not-found").Run() // #nosec G204
 		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", excNS, "--ignore-not-found").Run() // #nosec G204
 	}()
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-lbl",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "rollout", "status", "deployment/lbl-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Source lbl-app deployment did not become ready in %s: %s", incNS, string(out))
 
-	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
-	for i, v := range vars {
-		switch v.Name {
-		case "source_brs_connection_name":
-			vars[i].Value = fmt.Sprintf("%s-lbl-conn", prefix)
-		}
-	}
-	vars = append(vars,
-		testschematic.TestSchematicTerraformVar{
-			Name:     "protection_groups",
-			DataType: "list(object)",
-			Value: []map[string]interface{}{
+	origUIDOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "namespace", incNS, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read original UID of %s: %s", incNS, string(origUIDOut))
+	origUID := strings.TrimSpace(string(origUIDOut))
+	require.NotEmpty(t, origUID, "Expected non-empty original namespace UID")
+
+	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
+	require.NoError(t, err, "Failed to copy repository to temp folder")
+	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
+	scriptsDir := filepath.Join(tempRepoDir, "scripts")
+
+	policyName := fmt.Sprintf("%s-lbl-policy", prefix)
+	pgName := fmt.Sprintf("%s-lbl-pg", prefix)
+
+	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+		TerraformDir: daDir,
+		Vars: map[string]interface{}{
+			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"source_cluster_id":                   clusterID,
+			"source_cluster_resource_group_id":    rgID,
+			"region":                              region,
+			"existing_brs_instance_crn":           existing_brs_instance_crn,
+			"source_brs_connection_name":          fmt.Sprintf("%s-lbl-conn", prefix),
+			"source_brs_create_new_connection":    true,
+			"source_kube_type":                    "openshift",
+			"source_connection_env_type":          "kRoksVpc",
+			"brs_endpoint_type":                   "public",
+			"source_cluster_config_endpoint_type": "private",
+			"dsc_replicas":                        1,
+			"enable_auto_protect":                 false,
+			"deployment_mode":                     "backup_only",
+			"upgrade_mode":                        "kAlwaysAsk",
+			"policies": []map[string]interface{}{
 				{
-					"name":        fmt.Sprintf("%s-lbl-pg", prefix),
-					"policy_name": fmt.Sprintf("%s-test-policy", prefix),
+					"name":              policyName,
+					"create_new_policy": true,
+					"schedule": map[string]interface{}{
+						"unit":         "Days",
+						"day_schedule": map[string]interface{}{"frequency": 1},
+					},
+					"retention": map[string]interface{}{
+						"duration": 2,
+						"unit":     "Days",
+					},
+				},
+			},
+			"protection_groups": []map[string]interface{}{
+				{
+					"name":        pgName,
+					"policy_name": policyName,
 					"cluster_scoped_resource_inclusion_policy": "kDependentOnly",
 					"delete_snapshots":                         true,
 					"label_names": [][]string{
@@ -2607,24 +2697,138 @@ metadata:
 				},
 			},
 		},
-		testschematic.TestSchematicTerraformVar{
-			Name:     "upgrade_mode",
-			DataType: "string",
-			Value:    "kAlwaysAsk",
-		},
-	)
-	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
+	})
+	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+
+	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
+
+	brsGUID := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_guid")
+	brsTenant := terraform.OutputContext(t, context.Background(), tfOpts, "brs_tenant_id")
+	brsCRN := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_crn")
+	pgIDs := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	pgID := pgIDs[pgName]
+	require.NotEmpty(t, pgID, "Expected protection_group_ids[%s]", pgName)
+
+	pgParts := strings.Split(pgID, "::")
+	apiPgID := pgParts[len(pgParts)-1]
+
+	crnParts := strings.Split(brsCRN, ":")
+	require.GreaterOrEqual(t, len(crnParts), 6, "Unexpected BRS CRN format: %s", brsCRN)
+	brsURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com", brsGUID, crnParts[5])
+
+	runBackupAndVerify := func(phase string) string {
+		trigCmd := exec.Command(filepath.Join(scriptsDir, "trigger_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, apiPgID) // #nosec G204
+		trigCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                             // pragma: allowlist secret
+		trigOut, trigErr := trigCmd.CombinedOutput()
+		require.NoError(t, trigErr, "[%s] trigger_backup_run.sh failed: %s", phase, string(trigOut))
+
+		waitCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, apiPgID, "45", "30") // #nosec G204
+		waitCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                          // pragma: allowlist secret
+		waitOut, waitErr := waitCmd.Output()
+		require.NoError(t, waitErr, "[%s] wait_for_backup_run.sh failed: %s", phase, string(waitOut))
+
+		var res struct {
+			SnapshotID string `json:"snapshot_id"`
+		}
+		require.NoError(t, json.Unmarshal(waitOut, &res), "[%s] Failed to parse wait_for_backup_run.sh JSON: %s", phase, string(waitOut))
+		require.NotEmpty(t, res.SnapshotID, "[%s] Expected non-empty snapshot_id", phase)
+
+		// Inspect latest run object details to verify incNS (not excNS) was backed up
+		// with non-zero bytes (catches silent 0-byte [1-10-8] failures after restore).
+		inspectScript := fmt.Sprintf(`
+set -euo pipefail
+source "%s/common_utils.sh"
+TOKEN=$(get_iam_token "$IBMCLOUD_API_KEY" "public")
+curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
+  "%s/v2/data-protect/protection-groups/%s/runs?includeObjectDetails=true&numRuns=1"
+`, scriptsDir, brsTenant, brsURL, apiPgID)
+		inspCmd := exec.Command("/bin/bash", "-c", inspectScript)                      // #nosec G204
+		inspCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey)) // pragma: allowlist secret
+		inspOut, inspErr := inspCmd.Output()
+		require.NoError(t, inspErr, "[%s] Failed to inspect latest backup run: %s", phase, string(inspOut))
+
+		var runsResp struct {
+			Runs []struct {
+				Objects []struct {
+					Object struct {
+						Name string `json:"name"`
+					} `json:"object"`
+					LocalSnapshotInfo *struct {
+						SnapshotInfo *struct {
+							Status string `json:"status"`
+							Stats  *struct {
+								BytesRead        int64 `json:"bytesRead"`
+								BytesWritten     int64 `json:"bytesWritten"`
+								LogicalSizeBytes int64 `json:"logicalSizeBytes"`
+							} `json:"stats"`
+						} `json:"snapshotInfo"`
+					} `json:"localSnapshotInfo"`
+				} `json:"objects"`
+			} `json:"runs"`
+		}
+		require.NoError(t, json.Unmarshal(inspOut, &runsResp), "[%s] Failed to parse BRS runs response: %s", phase, string(inspOut))
+		require.NotEmpty(t, runsResp.Runs, "[%s] Expected at least 1 backup run", phase)
+
+		foundInc := false
+		foundExc := false
+		var incBytes int64
+		for _, obj := range runsResp.Runs[0].Objects {
+			if obj.Object.Name == incNS {
+				foundInc = true
+				if obj.LocalSnapshotInfo != nil && obj.LocalSnapshotInfo.SnapshotInfo != nil && obj.LocalSnapshotInfo.SnapshotInfo.Stats != nil {
+					s := obj.LocalSnapshotInfo.SnapshotInfo.Stats
+					incBytes = s.BytesRead + s.BytesWritten + s.LogicalSizeBytes
+				}
+			}
+			if obj.Object.Name == excNS {
+				foundExc = true
+			}
+		}
+		assert.True(t, foundInc, "[%s] Expected included namespace %s in backup run objects", phase, incNS)
+		assert.False(t, foundExc, "[%s] Expected excluded namespace %s NOT to be in backup run objects", phase, excNS)
+		assert.Greater(t, incBytes, int64(0), "[%s] Expected non-zero backup stats for %s (guards against silent 0-byte [1-10-8] failure)", phase, incNS)
+
+		return res.SnapshotID
 	}
 
-	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+	// Phase 1 — Initial Backup #1 via kubernetes.io/metadata.name:<incNS>
+	snapshotID1 := runBackupAndVerify("backup-1-initial")
+
+	// Phase 2 — Delete incNS completely, then restore it in-place (same name, brand-new UID)
+	delOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--wait=true", "--timeout=300s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to delete namespace %s before restore: %s", incNS, string(delOut))
+
+	recCmd := exec.Command(filepath.Join(scriptsDir, "trigger_recovery.sh"), brsURL, brsTenant, "public", brsGUID, apiPgID, snapshotID1, fmt.Sprintf("lbl-inplace-%s", prefix), "", "") // #nosec G204
+	recCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                                                                       // pragma: allowlist secret
+	recOut, err := recCmd.Output()
+	require.NoError(t, err, "trigger_recovery.sh (in-place restore of %s) failed: %s", incNS, string(recOut))
+	recLines := strings.Split(strings.TrimSpace(string(recOut)), "\n")
+	recoveryID := strings.TrimSpace(recLines[len(recLines)-1])
+	require.NotEmpty(t, recoveryID, "Expected non-empty recovery_id from trigger_recovery.sh")
+
+	waitRecCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_recovery_completion.sh"), brsURL, brsTenant, "public", brsGUID, recoveryID, "30", "30") // #nosec G204
+	waitRecCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                                      // pragma: allowlist secret
+	waitRecOut, err := waitRecCmd.CombinedOutput()
+	require.NoError(t, err, "wait_for_recovery_completion.sh failed: %s", string(waitRecOut))
+
+	// Verify restored namespace has a NEW Kubernetes UID and preserves v1 data
+	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "rollout", "status", "deployment/lbl-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Restored lbl-app deployment did not become ready in %s: %s", incNS, string(out))
+
+	restoredUIDOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "namespace", incNS, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read restored UID of %s: %s", incNS, string(restoredUIDOut))
+	restoredUID := strings.TrimSpace(string(restoredUIDOut))
+	assert.NotEqual(t, origUID, restoredUID, "Expected restored namespace %s to have a new Kubernetes UID", incNS)
+
+	restoredData, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "exec", "deployment/lbl-app", "--", "cat", "/data/marker.txt").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read /data/marker.txt from restored pod: %s", string(restoredData))
+	assert.Equal(t, v1Marker, strings.TrimSpace(string(restoredData)), "Expected restored PVC to preserve v1-before-delete marker")
+
+	// Mutate data post-restore before running Backup #2
+	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "exec", "deployment/lbl-app", "--", "sh", "-c", fmt.Sprintf("echo '%s' > /data/marker.txt", v2Marker)).CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to mutate data after restore: %s", string(mutOut))
+
+	// Phase 3 — Re-backup on the SAME unchanged label-based PG (no manual repoint!)
+	snapshotID2 := runBackupAndVerify("backup-2-post-restore")
+	assert.NotEqual(t, snapshotID1, snapshotID2, "Expected post-restore Backup #2 to produce a distinct snapshot ID")
 }
