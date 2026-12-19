@@ -593,7 +593,7 @@ resource "helm_release" "data_source_connector" {
   chart            = local.dsc_chart
   repository       = local.dsc_chart_location
   namespace        = kubernetes_namespace_v1.dsc_namespace[0].metadata[0].name
-  version          = local.dsc_chart_version
+  version          = local.dsc_chart_version != "" ? local.dsc_chart_version : null
   create_namespace = false
   timeout          = var.dsc_helm_timeout
   wait             = true

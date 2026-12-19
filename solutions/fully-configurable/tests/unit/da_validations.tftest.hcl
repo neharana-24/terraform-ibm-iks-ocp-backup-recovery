@@ -632,6 +632,11 @@ run "advanced_protection_policies_worm_extended_blackout_timeouts" {
             retention = {
               duration = 14
               unit     = "Days"
+              data_lock_config = {
+                mode     = "Administrative"
+                unit     = "Days"
+                duration = 1
+              }
             }
             run_type = "Regular"
           }
@@ -873,4 +878,45 @@ run "v212_label_names_cluster_scoped_and_upgrade_mode" {
     condition     = contains(keys(module.protect_cluster.protection_group_ids), "v212-pg")
     error_message = "Expected DA to wire label_names protection group 'v212-pg' into module.protect_cluster."
   }
+}
+
+run "policy_worm_extended_retention_without_data_lock_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "invalid-worm-ext-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+          data_lock_config = {
+            mode     = "Administrative"
+            unit     = "Days"
+            duration = 1
+          }
+        }
+        extended_retention = [
+          {
+            schedule = {
+              unit      = "Weeks"
+              frequency = 1
+            }
+            retention = {
+              duration = 14
+              unit     = "Days"
+            }
+            run_type = "Regular"
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
 }

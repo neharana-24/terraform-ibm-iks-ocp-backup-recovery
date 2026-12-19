@@ -975,6 +975,19 @@ variable "policies" {
     error_message = "Data lock mode must be 'Compliance' or 'Administrative'."
   }
 
+  # 4b. WORM consistency: if local retention enables data_lock_config, every extended_retention entry must also enable it
+  validation {
+    condition = alltrue([
+      for p in var.policies : (
+        try(p.retention.data_lock_config, null) == null ? true : alltrue([
+          for ext in coalesce(p.extended_retention, []) :
+          try(ext.retention.data_lock_config, null) != null
+        ])
+      )
+    ])
+    error_message = "When local retention has `data_lock_config` (WORM), every `extended_retention` entry must also define `data_lock_config`."
+  }
+
   # 5. Blackout Window Weekdays (Registry Constraint: Proper case day names)
   validation {
     condition = alltrue([

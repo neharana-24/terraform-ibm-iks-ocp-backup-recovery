@@ -98,35 +98,36 @@ call_api() {
 
 latest_snapshot_id() {
   local body=$1
-  # Find the first successful (Succeeded status) snapshot ID
-  # Only return snapshots from completed backups, not running ones
+  # Find the first successful (Succeeded or SucceededWithWarning) snapshot ID.
+  # Only return snapshots from completed backups, not running ones.
   echo "$body" | jq -r '
+    def is_ok: (. // "") | test("^(Succeeded|SucceededWithWarning)$");
     [
       .runs[]? |
       (
-        # Object-level archival snapshots (most common for Kubernetes) - only if Succeeded
-        (.objects[]?.archivalInfo?.archivalTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
+        # Object-level archival snapshots (most common for Kubernetes)
+        (.objects[]?.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Object-level local snapshots - only if Succeeded
-        (.objects[]?.localSnapshotInfo? | select(.snapshotInfo?.status == "Succeeded") | .snapshotInfo?.snapshotId),
+        # Object-level local snapshots
+        (.objects[]?.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
 
-        # Object-level replication snapshots - only if Succeeded
-        (.objects[]?.replicationInfo?.replicationTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
+        # Object-level replication snapshots
+        (.objects[]?.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Run-level archival info - only if Succeeded
-        (.archivalInfo?.archivalTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
+        # Run-level archival info
+        (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Run-level replication info - only if Succeeded
-        (.replicationInfo?.replicationTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
+        # Run-level replication info
+        (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Direct snapshot locations (for local backups) - only if Succeeded
-        (.localBackupInfo? | select(.status == "Succeeded" or .snapshotInfo?.status == "Succeeded") | .snapshotInfo?.snapshotId),
+        # Direct snapshot locations (for local backups)
+        (.localBackupInfo? | select((.status | is_ok) or (.snapshotInfo?.status | is_ok)) | .snapshotInfo?.snapshotId),
 
         # Nested in run instances
         (.localBackupInfo?.runInstances[]? | (
-          (select(.status == "Succeeded" or .snapshotInfo?.status == "Succeeded") | .snapshotInfo?.snapshotId),
-          (.archivalInfo?.archivalTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
-          (.replicationInfo?.replicationTargetResults[]? | select(.status == "Succeeded") | .snapshotId)
+          (select((.status | is_ok) or (.snapshotInfo?.status | is_ok)) | .snapshotInfo?.snapshotId),
+          (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
+          (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
         ))
       )
     ] | map(select(. != null and . != "")) | .[0] // empty
@@ -160,7 +161,13 @@ check_for_failed_run() {
 get_run_status() {
   local body=$1
   # Get the status of the latest run for logging
-  echo "$body" | jq -r '.runs[0]?.localBackupInfo?.status // "Unknown"'
+  echo "$body" | jq -r '
+    .runs[0]?.localBackupInfo?.status
+    // .runs[0]?.archivalInfo?.archivalTargetResults[0]?.status
+    // .runs[0]?.objects[0]?.localSnapshotInfo?.snapshotInfo?.status
+    // .runs[0]?.objects[0]?.archivalInfo?.archivalTargetResults[0]?.status
+    // "Unknown"
+  '
 }
 
 main() {

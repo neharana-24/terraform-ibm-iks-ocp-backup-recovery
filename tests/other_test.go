@@ -290,6 +290,54 @@ func TestRunFullyConfigurableQuiesceHooks(t *testing.T) {
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	quiesceNS := fmt.Sprintf("%s-quiesce-ns", prefix)
+	quiesceManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-primary
+  namespace: %[1]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: app-primary
+  template:
+    metadata:
+      labels:
+        app: app-primary
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: test-app
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command: ["/bin/sh", "-c", "sleep infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+`, quiesceNS)
+	qApply := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	qApply.Stdin = strings.NewReader(quiesceManifest)
+	qOut, qErr := qApply.CombinedOutput()
+	require.NoError(t, qErr, "Failed to seed quiesce workload in %s: %s", quiesceNS, string(qOut))
+	t.Cleanup(func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", quiesceNS, "--ignore-not-found").Run() // #nosec G204
+	})
+	qOut, qErr = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", quiesceNS, "rollout", "status", "deployment/app-primary", "--timeout=300s").CombinedOutput() // #nosec G204
+	require.NoError(t, qErr, "Quiesce app-primary deployment did not become ready in %s: %s", quiesceNS, string(qOut))
+
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
 		Testing:               t,
 		Prefix:                "fc-qsc",
@@ -318,7 +366,7 @@ func TestRunFullyConfigurableQuiesceHooks(t *testing.T) {
 					"delete_snapshots":      true,
 					"objects": []map[string]interface{}{
 						{
-							"name":                        "default",
+							"name":                        quiesceNS,
 							"fail_backup_on_hook_failure": true,
 							"quiesce_groups": []map[string]interface{}{
 								{
@@ -614,6 +662,11 @@ func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+	nonCSINS := fmt.Sprintf("%s-noncsi-ns", prefix)
+	seedSimpleNamespace(t, kubeconfig, nonCSINS)
+
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
 		Testing:               t,
 		Prefix:                "fc-ncsi",
@@ -645,7 +698,7 @@ func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
 					"delete_snapshots":      true,
 					"objects": []map[string]interface{}{
 						{
-							"name": "default",
+							"name": nonCSINS,
 						},
 					},
 				},
@@ -681,6 +734,13 @@ func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+	primaryNS := fmt.Sprintf("%s-mpg-pri", prefix)
+	secondaryNS := fmt.Sprintf("%s-mpg-sec", prefix)
+	seedSimpleNamespace(t, kubeconfig, primaryNS)
+	seedSimpleNamespace(t, kubeconfig, secondaryNS)
+
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
 		Testing:               t,
 		Prefix:                "fc-mpg",
@@ -710,13 +770,13 @@ func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 					"name":             fmt.Sprintf("%s-pg-primary", prefix),
 					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
 					"delete_snapshots": true,
-					"objects":          []map[string]interface{}{{"name": "default"}},
+					"objects":          []map[string]interface{}{{"name": primaryNS}},
 				},
 				{
 					"name":             secondaryPGName,
 					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
 					"delete_snapshots": true,
-					"objects":          []map[string]interface{}{{"name": "default"}},
+					"objects":          []map[string]interface{}{{"name": secondaryNS}},
 				},
 			},
 		},
@@ -915,6 +975,11 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+	polNS := fmt.Sprintf("%s-pol-ns", prefix)
+	seedSimpleNamespace(t, kubeconfig, polNS)
+
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
 		Testing:               t,
 		Prefix:                "fc-pol",
@@ -959,6 +1024,11 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 							"retention": map[string]interface{}{
 								"duration": 7,
 								"unit":     "Days",
+								"data_lock_config": map[string]interface{}{
+									"mode":     "Administrative",
+									"unit":     "Days",
+									"duration": 1,
+								},
 							},
 							"run_type": "Regular",
 						},
@@ -1001,7 +1071,7 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 				"policy_name":      advPolicyName,
 				"delete_snapshots": true,
 				"objects": []map[string]interface{}{
-					{"name": "default"},
+					{"name": polNS},
 				},
 			},
 		},
@@ -1101,6 +1171,11 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+	fltNS := fmt.Sprintf("%s-flt-ns", prefix)
+	seedSimpleNamespace(t, kubeconfig, fltNS)
+
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
 		Testing:               t,
 		Prefix:                "fc-flt",
@@ -1150,7 +1225,7 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 						{"key": "k8s_velero_timeout_mins", "value": "90"},
 					},
 					"objects": []map[string]interface{}{
-						{"name": "default"},
+						{"name": fltNS},
 					},
 				},
 			},
@@ -1277,20 +1352,49 @@ func fetchClusterKubeconfig(t *testing.T, clusterID string) string {
 	return outPath
 }
 
+// seedSimpleNamespace creates a user namespace containing a tiny ConfigMap so
+// BRS indexes it as a protectable source/label (ROKS's built-in "default"
+// namespace is not reliably indexed by BRS), and registers cleanup.
+func seedSimpleNamespace(t *testing.T, kubeconfig, ns string) {
+	t.Helper()
+	manifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: brs-seed
+  namespace: %[1]s
+data:
+  purpose: e2e-test
+`, ns)
+	cmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	cmd.Stdin = strings.NewReader(manifest)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed namespace %s: %s", ns, string(out))
+	t.Cleanup(func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", ns, "--ignore-not-found").Run() // #nosec G204
+	})
+}
+
 // TestRunDoubleRegistrationGuardE2E pre-creates a conflicting
 // brs-backup-agent-test namespace on the cluster and verifies that the DA
 // fails fast during apply via check-existing-registration.sh (COV-21).
 func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
 
 	prefix := fmt.Sprintf("ocp-grd-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "cluster_resource_group_id")
+	region := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
 	const conflictNS = "brs-backup-agent-test"
@@ -1301,25 +1405,39 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", conflictNS, "--ignore-not-found").Run() // #nosec G204
 	}()
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-grd",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: true,
+	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
+	require.NoError(t, err, "Failed to copy repository to temp folder")
+	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
+
+	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+		TerraformDir: daDir,
+		Vars: map[string]interface{}{
+			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"provider_visibility":                 "public",
+			"source_cluster_id":                   clusterID,
+			"source_cluster_resource_group_id":    rgID,
+			"region":                              region,
+			"existing_brs_instance_crn":           existing_brs_instance_crn,
+			"source_brs_connection_name":          fmt.Sprintf("%s-grd-conn", prefix),
+			"source_brs_create_new_connection":    true,
+			"source_kube_type":                    "openshift",
+			"source_connection_env_type":          "kRoksVpc",
+			"brs_endpoint_type":                   "public",
+			"source_cluster_config_endpoint_type": "private",
+			"dsc_replicas":                        1,
+			"enable_auto_protect":                 false,
+			"deployment_mode":                     "backup_only",
+		},
 	})
+	defer terraform.DestroyContext(t, context.Background(), tfOpts)
 
-	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
-	for i, v := range vars {
-		if v.Name == "source_brs_connection_name" {
-			vars[i].Value = fmt.Sprintf("%s-grd-conn", prefix)
-		}
-	}
-	options.TerraformVars = vars
-
-	err = options.RunSchematicTest()
-	require.Error(t, err, "Expected apply to fail fast when a conflicting brs-backup-agent-* namespace exists")
+	applyOut, applyErr := terraform.InitAndApplyContextE(t, context.Background(), tfOpts)
+	require.Error(t, applyErr, "Expected apply to fail fast when a conflicting brs-backup-agent-* namespace exists")
+	combined := applyOut + "\n" + applyErr.Error()
+	assert.True(t,
+		strings.Contains(combined, "brs-backup-agent") || strings.Contains(combined, "check-existing-registration"),
+		"Expected error output to mention brs-backup-agent conflict or check-existing-registration, got: %s", combined,
+	)
 }
 
 // TestRunStaleDSCPVCRecoveryE2E creates an orphaned DSC PVC (with 0 pods) in
@@ -1352,7 +1470,7 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  storageClassName: ibmc-vpc-block-5iops-tier
   resources:
     requests:
       storage: 10Gi
@@ -1564,6 +1682,10 @@ runAsUser:
   type: MustRunAsRange
 seLinuxContext:
   type: MustRunAs
+seccompProfiles:
+  - runtime/default
+supplementalGroups:
+  type: RunAsAny
 volumes:
   - configMap
   - emptyDir
@@ -2049,6 +2171,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 		}
 		return map[string]interface{}{
 			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"provider_visibility":                 "public",
 			"source_cluster_id":                   clusterID,
 			"source_cluster_resource_group_id":    rgID,
 			"region":                              region,
@@ -2166,7 +2289,7 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  storageClassName: ibmc-vpc-block-5iops-tier
   resources:
     requests:
       storage: 10Gi
@@ -2235,6 +2358,7 @@ spec:
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
 			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"provider_visibility":                 "public",
 			"source_cluster_id":                   clusterID,
 			"source_cluster_resource_group_id":    rgID,
 			"region":                              region,
@@ -2546,7 +2670,7 @@ func TestRunFullyConfigurableLabelNamesAnd7313Features(t *testing.T) {
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
-	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "resource_group_id")
+	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "cluster_resource_group_id")
 	region := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
@@ -2572,7 +2696,7 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  storageClassName: ibmc-vpc-block-5iops-tier
   resources:
     requests:
       storage: 10Gi
@@ -2654,6 +2778,7 @@ metadata:
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
 			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"provider_visibility":                 "public",
 			"source_cluster_id":                   clusterID,
 			"source_cluster_resource_group_id":    rgID,
 			"region":                              region,

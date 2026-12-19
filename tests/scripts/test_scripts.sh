@@ -566,6 +566,35 @@ assert_eq "wait_for_backup_run fallback PG discovery + 503 retry exits 0" "0" "$
 assert_eq "wait_for_backup_run fallback snapshot_id" "snap-ap-fallback-002" "$(echo "$wait_out" | jq -r '.snapshot_id')"
 assert_eq "wait_for_backup_run fallback pg_id" "444:555:666" "$(echo "$wait_out" | jq -r '.protection_group_id')"
 assert_eq "wait_for_backup_run retried after 503" "2" "$(cat "$POLL_COUNT_FILE")"
+
+# 8d. SucceededWithWarning status (common on AutoProtectK8s runs) is accepted
+cat > "$MOCK_DIR/curl" << 'EOF'
+#!/usr/bin/env bash
+url=""
+for arg in "$@"; do
+  if [[ "$arg" == http* ]]; then
+    url="$arg"
+  fi
+done
+case "$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    printf '{"runs":[{"id":"run-warn","objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"SucceededWithWarning","snapshotId":"snap-warn-003"}]}}]}]}\n200' ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run SucceededWithWarning exits 0" "0" "$rc"
+assert_eq "wait_for_backup_run SucceededWithWarning snapshot_id" "snap-warn-003" "$(echo "$wait_out" | jq -r '.snapshot_id')"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################
