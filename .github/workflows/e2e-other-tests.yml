@@ -4,6 +4,11 @@ permissions:
   contents: read
 
 on:
+  # TEMPORARY WORKAROUND — remove before merging PR #93.
+  # GitHub Actions only indexes workflow_dispatch from the default branch (main).
+  # Applying label `run-other-e2e` on PR #93 runs the overnight sequential E2E wave matrix.
+  pull_request:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       # Notable on-demand targets (pass as ^TestName$):
@@ -32,6 +37,7 @@ on:
 
 jobs:
   run-e2e-other-test:
+    if: github.event_name == 'workflow_dispatch'
     name: Run E2E Test
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -57,3 +63,67 @@ jobs:
           TIMEOUT_MINS: ${{ inputs.timeout_minutes }}
         run: |
           go test -run "${TEST_REGEX}" -count=1 -v -timeout "${TIMEOUT_MINS}m" .
+
+  # TEMPORARY WORKAROUND — remove before merging PR #93.
+  run-e2e-pr-waves:
+    if: github.event_name == 'pull_request' && github.event.label.name == 'run-other-e2e'
+    name: "E2E Wave: ${{ matrix.wave.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    container:
+      image: icr.io/goldeneye_images/goldeneye-ci-image:stable
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        wave:
+          - name: wave-17-dsc-vpc-file
+            regex: "^TestRunFullyConfigurableDSCOnVPCFileStorage$"
+          - name: wave-18-dsc-odf
+            regex: "^TestRunFullyConfigurableDSCOnODFStorage$"
+          - name: wave-20-restore-hooks
+            regex: "^TestRunRootRestoreHooks$"
+          - name: wave-14-ocp-native-rwx
+            regex: "^(TestRunFullyConfigurableOCPNativeWorkloads|TestRunFullyConfigurableRWXFileStorage)$"
+          - name: wave-16-pit-kms
+            regex: "^(TestRunMultiSnapshotPointInTimeRecovery|TestRunFullyConfigurableKMSEncryptedPVCs)$"
+          - name: wave-02-same-cluster-labels
+            regex: "^(TestRunFullyConfigurableSameClusterRecovery|TestRunFullyConfigurableLabelNamesAnd7313Features)$"
+          - name: wave-04-quiesce-non-csi
+            regex: "^(TestRunFullyConfigurableQuiesceHooks|TestRunFullyConfigurableNonCSIBackup)$"
+          - name: wave-15-day2-lifecycle
+            regex: "^TestRunDay2LifecycleAndScaleOperations$"
+          - name: wave-19-iks-dsc-file-block
+            regex: "^TestRunFullyConfigurableIKSDSCFileAndBlock$"
+    env:
+      TF_VAR_ibmcloud_api_key: ${{ secrets.IBMCLOUD_API_KEY }}
+      IC_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+      IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+      GODEBUG: http2client=0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tools and log in to IBM Cloud CLI
+        run: |
+          for tool in go terraform kubectl helm jq ibmcloud; do
+            command -v "${tool}" >/dev/null || { echo "Missing required tool: ${tool}" >&2; exit 1; }
+          done
+          ibmcloud login --apikey "${IBMCLOUD_API_KEY}" --no-region -q
+
+      - name: Run E2E wave
+        working-directory: tests
+        env:
+          WAVE_NAME: ${{ matrix.wave.name }}
+          TEST_REGEX: ${{ matrix.wave.regex }}
+        run: |
+          set -o pipefail
+          go test -run "${TEST_REGEX}" -count=1 -v -timeout 240m . 2>&1 | tee "${RUNNER_TEMP}/${WAVE_NAME}.log"
+
+      - name: Upload wave log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-log-${{ matrix.wave.name }}
+          path: ${{ runner.temp }}/${{ matrix.wave.name }}.log
+          retention-days: 7
