@@ -2184,6 +2184,7 @@ func TestRunFullyConfigurableRWXFileStorage(t *testing.T) {
 
 	prefix := fmt.Sprintf("ocp-rwx-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"region":              rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))],
 		"enable_vpc_file_csi": true,
 	})
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
@@ -2236,7 +2237,7 @@ spec:
   storageClassName: %[2]s
   resources:
     requests:
-      storage: 10Gi
+      storage: 20Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -2287,6 +2288,9 @@ spec:
 
 	rolloutCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s") // #nosec G204
 	out, err := rolloutCmd.CombinedOutput()
+	if err != nil {
+		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
+	}
 	require.NoError(t, err, "Source 2-replica rwx-writer deployment did not become ready: %s", string(out))
 
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
@@ -3202,6 +3206,26 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 	assert.NotEqual(t, snapshotID1, snapshotID2, "Expected post-restore Backup #2 to produce a distinct snapshot ID")
 }
 
+// rfsValidRegions lists IBM Cloud regions that support Regional File Storage (profile: rfs).
+var rfsValidRegions = []string{"us-south", "us-east", "eu-de", "eu-gb", "jp-tok"}
+
+// dumpNamespaceDiagnostics prints best-effort pod/PVC/event and log diagnostics
+// for ns when a deployment rollout times out.
+func dumpNamespaceDiagnostics(t *testing.T, kubeconfig, ns string) {
+	t.Helper()
+	cmds := [][]string{
+		{"-n", ns, "get", "pods,pvc,events", "-o", "wide"},
+		{"-n", ns, "describe", "pvc"},
+		{"-n", ns, "describe", "pods"},
+		{"-n", ns, "logs", "--all-containers=true", "--tail=50", "--prefix=true", "-l", "app"},
+	}
+	for _, args := range cmds {
+		full := append([]string{"--kubeconfig", kubeconfig}, args...)
+		out, err := exec.Command("kubectl", full...).CombinedOutput() // #nosec G204
+		t.Logf("[diag] kubectl %s (err=%v):\n%s", strings.Join(args, " "), err, string(out))
+	}
+}
+
 // verifyDSCPVCAndPod verifies that the DSC PVC (data-dsc-0) is Bound on the
 // expected StorageClass and CSI driver, and that pod dsc-0 is Ready.
 func verifyDSCPVCAndPod(t *testing.T, kubeconfig, dscNS, expectedSC, expectedCSIDriver string) error {
@@ -3248,6 +3272,7 @@ func TestRunFullyConfigurableDSCOnVPCFileStorage(t *testing.T) {
 
 	prefix := fmt.Sprintf("ocp-dscf-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"region":              rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))],
 		"enable_vpc_file_csi": true,
 	})
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
@@ -3255,6 +3280,7 @@ func TestRunFullyConfigurableDSCOnVPCFileStorage(t *testing.T) {
 	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
 
 	const dscFileSC = "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+	const workloadFileSC = "ibmc-vpc-file-regional-max-bandwidth-sds"
 	const markerValue = "cov-32-dsc-file-intact"
 	sourceNS := fmt.Sprintf("%s-file-ns", prefix)
 	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
@@ -3295,7 +3321,7 @@ spec:
   storageClassName: %[2]s
   resources:
     requests:
-      storage: 10Gi
+      storage: 20Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -3335,7 +3361,7 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: dscf-shared-data
-`, sourceNS, dscFileSC, markerValue)
+`, sourceNS, workloadFileSC, markerValue)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, workloadManifest, fmt.Sprintf("seed VPC File workload in %s", sourceNS), 15, 10*time.Second)
@@ -3345,6 +3371,9 @@ spec:
 	}()
 
 	rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/file-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	if err != nil {
+		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
+	}
 	require.NoError(t, err, "Source file-app deployment did not become ready in %s: %s", sourceNS, string(rolloutOut))
 
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
@@ -3405,6 +3434,7 @@ spec:
 			return fmt.Errorf("expected restored PVC dscf-shared-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
 		}
 		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/file-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 			return fmt.Errorf("restored file-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(out))
 		}
 		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/file-app", "--", "cat", "/data/marker.txt").CombinedOutput() // #nosec G204
@@ -3676,6 +3706,7 @@ func TestRunFullyConfigurableIKSDSCFileAndBlock(t *testing.T) {
 
 	prefix := fmt.Sprintf("iks-dscf-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"region":              rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))],
 		"use_iks":             true,
 		"enable_vpc_file_csi": true,
 	})
@@ -3684,6 +3715,7 @@ func TestRunFullyConfigurableIKSDSCFileAndBlock(t *testing.T) {
 	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
 
 	const dscFileSC = "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+	const workloadFileSC = "ibmc-vpc-file-regional-max-bandwidth-sds"
 	const blockSC = "ibmc-vpc-block-metro-5iops-tier"
 	const blockMarker = "cov-34-iks-block-intact"
 	const fileMarker = "cov-34-iks-file-intact"
@@ -3745,6 +3777,9 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -3778,7 +3813,7 @@ spec:
   storageClassName: %[3]s
   resources:
     requests:
-      storage: 10Gi
+      storage: 20Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -3797,6 +3832,9 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -3818,7 +3856,7 @@ spec:
         - name: shared
           persistentVolumeClaim:
             claimName: iks-file-data
-`, sourceNS, blockSC, dscFileSC, blockMarker, fileMarker)
+`, sourceNS, blockSC, workloadFileSC, blockMarker, fileMarker)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, workloadManifest, fmt.Sprintf("seed IKS block and file workloads in %s", sourceNS), 15, 10*time.Second)
@@ -3829,6 +3867,9 @@ spec:
 
 	for _, deploy := range []string{"iks-block-app", "iks-file-app"} {
 		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s").CombinedOutput() // #nosec G204
+		if err != nil {
+			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
+		}
 		require.NoError(t, err, "Source %s deployment did not become ready in %s: %s", deploy, sourceNS, string(out))
 	}
 
