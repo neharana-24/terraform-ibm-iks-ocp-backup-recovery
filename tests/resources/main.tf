@@ -1,3 +1,7 @@
+data "ibm_container_cluster_versions" "cluster_versions" {
+  count = var.enable_odf && var.odf_version == null ? 1 : 0
+}
+
 ##############################################################################
 # Resource Group
 ##############################################################################
@@ -105,6 +109,10 @@ locals {
     }
   ]
 
+  resolved_odf_version = var.enable_odf ? (
+    var.odf_version != null ? var.odf_version : "${regex("^([0-9]+\\.[0-9]+)", data.ibm_container_cluster_versions.cluster_versions[0].default_openshift_version)[0]}.0"
+  ) : null
+
   ocp_addons = merge(
     {
       vpc-block-csi-driver = {
@@ -118,7 +126,7 @@ locals {
     } : {},
     var.enable_odf ? {
       openshift-data-foundation = {
-        version = var.odf_version
+        version = local.resolved_odf_version
         parameters_json = jsonencode({
           osdStorageClassName       = "ibmc-vpc-block-metro-10iops-tier"
           billingType               = "advanced"

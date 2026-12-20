@@ -223,7 +223,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -481,7 +481,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: test-app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command: ["/bin/sh", "-c", "sleep infinity"]
           securityContext:
             allowPrivilegeEscalation: false
@@ -2019,7 +2019,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: web
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command: ["/bin/sh", "-c", "sleep infinity"]
           ports:
             - containerPort: 8080
@@ -2065,7 +2065,7 @@ spec:
     - name: latest
       from:
         kind: DockerImage
-        name: registry.access.redhat.com/ubi9/ubi-minimal:latest
+        name: icr.io/ext/cohesity/busybox:latest
 ---
 apiVersion: test.brs.ibm.com/v1alpha1
 kind: Widget
@@ -2260,7 +2260,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: writer
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -2567,7 +2567,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -2797,7 +2797,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -2971,7 +2971,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -3344,7 +3344,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -3514,7 +3514,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -3566,7 +3566,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -3594,6 +3594,9 @@ spec:
 
 	for _, deploy := range []string{"odf-rbd-app", "odf-cephfs-app"} {
 		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s").CombinedOutput() // #nosec G204
+		if err != nil {
+			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
+		}
 		require.NoError(t, err, "Source %s deployment did not become ready in %s: %s", deploy, sourceNS, string(out))
 	}
 
@@ -3676,6 +3679,7 @@ spec:
 
 		for _, deploy := range []string{"odf-rbd-app", "odf-cephfs-app"} {
 			if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+				dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 				return fmt.Errorf("restored %s deployment did not become ready in %s: %w (%s)", deploy, restoredNS, err, string(out))
 			}
 		}
@@ -3784,7 +3788,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -3839,7 +3843,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -4020,7 +4024,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          image: icr.io/ext/cohesity/busybox:latest
           command:
             - /bin/sh
             - -c
@@ -4046,6 +4050,9 @@ spec:
 		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
 	}()
 	rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/hook-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	if err != nil {
+		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
+	}
 	require.NoError(t, err, "Source hook-app deployment did not become ready in %s: %s", sourceNS, string(rolloutOut))
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
@@ -4270,7 +4277,7 @@ output "recovery_ids" {
 										"pre_recovery_hooks": []map[string]interface{}{
 											{
 												"command":         fmt.Sprintf("/bin/sh -c 'echo %s > /data/pre-restore-hook.txt'", preHookMarker),
-												"container_image": "registry.access.redhat.com/ubi9/ubi-minimal:latest",
+												"container_image": "icr.io/ext/cohesity/busybox:latest",
 												"container_name":  "pre-hook-init",
 												"volume_mounts": []map[string]interface{}{
 													{"name": "data", "mount_path": "/data"},
@@ -4308,6 +4315,9 @@ output "recovery_ids" {
 	require.NoError(t, err, "wait_for_recovery_completion.sh failed: %s", string(waitRecOut))
 
 	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/hook-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	if err != nil {
+		dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
+	}
 	require.NoError(t, err, "Restored hook-app deployment did not become ready in %s: %s", restoredNS, string(out))
 
 	for _, check := range []struct {

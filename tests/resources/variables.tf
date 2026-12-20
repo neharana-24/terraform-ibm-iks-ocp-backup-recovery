@@ -79,7 +79,7 @@ variable "enable_odf" {
 
 variable "odf_version" {
   type        = string
-  description = "Optional openshift-data-foundation addon version. Leave null so base-ocp-vpc selects the OCP-matched default without tripping its addon version validator."
+  description = "Optional openshift-data-foundation addon version. When null, tests/resources derives '<default_openshift_major.minor>.0' (e.g. '4.21.0') from data.ibm_container_cluster_versions because IBM Cloud's openshift-data-foundation addon has no default version."
   default     = null
   nullable    = true
 }
