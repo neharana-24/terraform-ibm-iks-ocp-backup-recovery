@@ -6,6 +6,14 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      # Notable on-demand targets (pass as ^TestName$):
+      #   - TestRunFullyConfigurableSameClusterRecovery
+      #   - TestRunFullyConfigurableRWXFileStorage (enables vpc-file-csi-driver 2.0)
+      #   - TestRunFullyConfigurableKMSEncryptedPVCs
+      #   - TestRunFullyConfigurableDSCOnVPCFileStorage (COV-32)
+      #   - TestRunFullyConfigurableDSCOnODFStorage (COV-33; 3-zone 6x bx2.16x64, use timeout_minutes >= 240)
+      #   - TestRunFullyConfigurableIKSDSCFileAndBlock (COV-34)
+      #   - TestRunRootRestoreHooks (COV-31 E2E)
       test_regex:
         description: "Go test -run regex (e.g. ^TestRunFullyConfigurableSameClusterRecovery$)"
         required: true

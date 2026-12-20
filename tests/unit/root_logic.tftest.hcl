@@ -1331,3 +1331,37 @@ run "plain_namespace_objects_auto_translate_to_label_names" {
     error_message = "Expected plain name-only objects to auto-translate to kubernetes.io/metadata.name label_names while per-object overrides remain in objects."
   }
 }
+
+# 26. DSC on VPC Regional File Storage (uid/gid=1000 rfs) — COV-32
+run "dsc_on_vpc_file_storage_class_cov32" {
+  command = plan
+
+  variables {
+    dsc_storage_class = "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+  }
+
+  assert {
+    condition = (
+      local.dsc_storage_class == "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000" &&
+      terraform_data.dsc_immutable_values[0].input.storage_class == "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+    )
+    error_message = "Expected dsc_storage_class to propagate VPC File StorageClass to local.dsc_storage_class and dsc_immutable_values."
+  }
+}
+
+# 27. DSC on ODF Ceph RBD StorageClass — COV-33
+run "dsc_on_odf_rbd_storage_class_cov33" {
+  command = plan
+
+  variables {
+    dsc_storage_class = "ocs-storagecluster-ceph-rbd"
+  }
+
+  assert {
+    condition = (
+      local.dsc_storage_class == "ocs-storagecluster-ceph-rbd" &&
+      terraform_data.dsc_immutable_values[0].input.storage_class == "ocs-storagecluster-ceph-rbd"
+    )
+    error_message = "Expected dsc_storage_class to propagate ODF Ceph RBD StorageClass to local.dsc_storage_class and dsc_immutable_values."
+  }
+}

@@ -46,49 +46,21 @@ data "ibm_container_cluster_config" "cluster_config" {
 # VPC Block CSI Driver Addon Upgrade (VPC clusters only, always-on)
 ##############################################################################
 
-# Fetch the full list of currently installed addons on the source cluster.
-# Always runs for VPC clusters — vpc_block_csi_driver_version is non-nullable
-# so it always has a value (default "5.2"). Skipped for Classic clusters.
-data "ibm_container_addons" "source_cluster_addons" {
-  count    = local.is_vpc && var.manage_vpc_block_csi_addon ? 1 : 0
-  provider = ibm.source_cluster
-  cluster  = var.source_cluster_id
-
-  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster]
-}
-
-locals {
-  # Build a map of existing addons keyed by name, then override vpc-block-csi-driver
-  # with the target version.  All other addons are preserved as-is.
-  # When the addon is not yet installed, it is added fresh.
-  existing_addons_map = local.is_vpc && var.manage_vpc_block_csi_addon ? {
-    for addon in try(data.ibm_container_addons.source_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-
-  merged_addons = local.is_vpc && var.manage_vpc_block_csi_addon ? merge(
-    local.existing_addons_map,
-    { "vpc-block-csi-driver" = var.vpc_block_csi_driver_version }
-  ) : {}
-}
-
-# Re-declare all addons with vpc-block-csi-driver pinned to the target version.
-# ibm_container_addons manages the full addon set — all addons from the data
-# source are included so nothing is removed unintentionally.
+# Manage only vpc-block-csi-driver with manage_all_addons = false so other
+# cluster addons (e.g. openshift-data-foundation, vpc-file-csi-driver) and
+# their parameters_json are never modified, drifted, or stripped.
 resource "ibm_container_addons" "source_cluster_addons" {
-  count    = local.is_vpc && var.manage_vpc_block_csi_addon ? 1 : 0
-  provider = ibm.source_cluster
-  cluster  = var.source_cluster_id
+  count             = local.is_vpc && var.manage_vpc_block_csi_addon ? 1 : 0
+  provider          = ibm.source_cluster
+  cluster           = var.source_cluster_id
+  manage_all_addons = false
 
-  dynamic "addons" {
-    for_each = local.merged_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = var.vpc_block_csi_driver_version
   }
 
-  depends_on = [data.ibm_container_addons.source_cluster_addons]
+  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster]
 }
 
 module "existing_brs_crn_parser" {

@@ -99,15 +99,68 @@ locals {
     {
       subnet_prefix    = "default"
       pool_name        = "default" # ibm_container_vpc_cluster automatically names default pool "default" (See https://github.com/IBM-Cloud/terraform-provider-ibm/issues/2849)
-      machine_type     = "bxf.4x16"
-      workers_per_zone = var.multi_zone ? 1 : 2 # minimum of 2 for single-zone, 1 per zone for 3-zone
+      machine_type     = var.worker_flavor
+      workers_per_zone = var.workers_per_zone != null ? var.workers_per_zone : (var.multi_zone ? 1 : 2)
       operating_system = var.use_iks ? "UBUNTU_24_64" : "RHCOS"
     }
   ]
 
+  ocp_addons = merge(
+    {
+      vpc-block-csi-driver = {
+        version = "5.2"
+      }
+    },
+    var.enable_vpc_file_csi ? {
+      vpc-file-csi-driver = {
+        version = "2.0"
+      }
+    } : {},
+    var.enable_odf ? {
+      openshift-data-foundation = {
+        version = var.odf_version
+        parameters_json = jsonencode({
+          osdStorageClassName       = "ibmc-vpc-block-metro-10iops-tier"
+          billingType               = "advanced"
+          resourceProfile           = "performance"
+          osdSize                   = "512Gi"
+          numOfOsd                  = "1"
+          autoDiscoverDevices       = "false"
+          clusterEncryption         = "false"
+          hpcsEncryption            = "false"
+          ignoreNoobaa              = "false"
+          ocsUpgrade                = "false"
+          autoDetectFlexibleScaling = "false"
+        })
+      }
+    } : {}
+  )
+
+  iks_addons = merge(
+    {
+      vpc-block-csi-driver = {
+        version = "5.2"
+      }
+    },
+    var.enable_vpc_file_csi ? {
+      vpc-file-csi-driver = {
+        version = "2.0"
+      }
+    } : {}
+  )
+
   cluster_name = "${var.prefix}-cluster"
   cluster_id   = var.use_iks ? module.iks_base[0].cluster_id : module.ocp_base[0].cluster_id
   cluster_crn  = var.use_iks ? module.iks_base[0].cluster_crn : module.ocp_base[0].cluster_crn
+}
+
+resource "terraform_data" "validate_odf_prerequisites" {
+  lifecycle {
+    precondition {
+      condition     = !var.enable_odf || (var.multi_zone && !var.use_iks)
+      error_message = "enable_odf = true requires multi_zone = true (3 subnets/zones) and use_iks = false (ROKS cluster)."
+    }
+  }
 }
 
 module "ocp_base" {
@@ -123,13 +176,10 @@ module "ocp_base" {
   ocp_version          = null
   vpc_subnets          = local.cluster_vpc_subnets
   worker_pools         = local.worker_pools
+  network_plugin       = var.network_plugin
   access_tags          = []
-  addons = {
-    vpc-block-csi-driver = {
-      version = "5.2"
-    }
-  }
-  depends_on = [time_sleep.wait_for_subnet]
+  addons               = local.ocp_addons
+  depends_on           = [time_sleep.wait_for_subnet, terraform_data.validate_odf_prerequisites]
 }
 
 module "iks_base" {
@@ -145,12 +195,16 @@ module "iks_base" {
   vpc_subnets          = local.cluster_vpc_subnets
   worker_pools         = local.worker_pools
   access_tags          = []
-  addons = {
-    vpc-block-csi-driver = {
-      version = "5.2"
-    }
-  }
-  depends_on = [time_sleep.wait_for_subnet]
+  addons               = local.iks_addons
+  depends_on           = [time_sleep.wait_for_subnet, terraform_data.validate_odf_prerequisites]
+}
+
+data "ibm_container_cluster_config" "cluster_config" {
+  cluster_name_id   = local.cluster_id
+  resource_group_id = module.resource_group.resource_group_id
+  admin             = true
+  config_dir        = path.module
+  depends_on        = [module.ocp_base, module.iks_base]
 }
 
 resource "ibm_container_vpc_worker_pool" "tainted_pool" {

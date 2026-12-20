@@ -175,36 +175,18 @@ data "ibm_container_cluster" "classic_cluster_data" {
   resource_group_id = module.resource_group.resource_group_id
 }
 
-# For existing VPC clusters: fetch current addons then upgrade vpc-block-csi-driver
-# to 5.2 while preserving all other installed addons unchanged.
-data "ibm_container_addons" "existing_cluster_addons" {
-  count      = var.cluster_name_id != null && !var.classic_cluster ? 1 : 0
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster_data]
-}
-
-locals {
-  existing_addons_map = var.cluster_name_id != null && !var.classic_cluster ? {
-    for addon in try(data.ibm_container_addons.existing_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-  merged_addons = var.cluster_name_id != null && !var.classic_cluster ? merge(
-    local.existing_addons_map,
-    { "vpc-block-csi-driver" = "5.2" }
-  ) : {}
-}
-
+# For existing VPC clusters: manage only vpc-block-csi-driver with
+# manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
+# their parameters_json are never modified, drifted, or stripped.
 resource "ibm_container_addons" "existing_cluster_addons_upgrade" {
-  count      = var.cluster_name_id != null && !var.classic_cluster ? 1 : 0
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_addons.existing_cluster_addons]
+  count             = var.cluster_name_id != null && !var.classic_cluster ? 1 : 0
+  cluster           = var.cluster_name_id
+  manage_all_addons = false
+  depends_on        = [data.ibm_container_vpc_cluster.vpc_cluster_data]
 
-  dynamic "addons" {
-    for_each = local.merged_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
   }
 }
 
@@ -215,8 +197,11 @@ data "ibm_container_cluster_config" "cluster_config" {
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
 }
 
-# Sleep to allow RBAC sync on cluster and wait for addon upgrade to complete
-# so the vpc-block-csi-driver is fully ready before the backup module starts.
+# Sleep to allow RBAC sync on cluster and give the default vpc-block-csi-driver
+# addon a brief settling buffer before the backup module starts.
+# NOTE: Clusters enabling vpc-file-csi-driver should explicitly verify addon
+# data-plane readiness (CSI controller, node DaemonSet, and ibmc-vpc-file-*
+# StorageClasses) before applying the backup/recovery module.
 resource "time_sleep" "wait_operators" {
   depends_on = [
     data.ibm_container_cluster_config.cluster_config,

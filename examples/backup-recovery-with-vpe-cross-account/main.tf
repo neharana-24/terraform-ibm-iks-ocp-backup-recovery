@@ -182,9 +182,10 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
 # is created. Must complete before the backup module runs because DSC PVC
 # provisioning depends on the CSI driver.
 resource "ibm_container_addons" "vpc_cluster_addons" {
-  count    = var.cluster_name_id == null ? 1 : 0
-  provider = ibm.source
-  cluster  = ibm_container_vpc_cluster.vpc_cluster[0].name
+  count             = var.cluster_name_id == null ? 1 : 0
+  provider          = ibm.source
+  cluster           = ibm_container_vpc_cluster.vpc_cluster[0].name
+  manage_all_addons = false
 
   depends_on = [ibm_container_vpc_cluster.vpc_cluster]
 
@@ -214,38 +215,19 @@ data "ibm_is_subnet" "cluster_subnet" {
   identifier = local.cluster_subnet_ids[count.index]
 }
 
-# For existing clusters: fetch current addons then upgrade vpc-block-csi-driver
-# to 5.2 while preserving all other installed addons unchanged.
-data "ibm_container_addons" "existing_cluster_addons" {
-  count      = var.cluster_name_id != null ? 1 : 0
-  provider   = ibm.source
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster_data]
-}
-
-locals {
-  existing_addons_map = var.cluster_name_id != null ? {
-    for addon in try(data.ibm_container_addons.existing_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-  merged_addons = var.cluster_name_id != null ? merge(
-    local.existing_addons_map,
-    { "vpc-block-csi-driver" = "5.2" }
-  ) : {}
-}
-
+# For existing clusters: manage only vpc-block-csi-driver with
+# manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
+# their parameters_json are never modified, drifted, or stripped.
 resource "ibm_container_addons" "existing_cluster_addons_upgrade" {
-  count      = var.cluster_name_id != null ? 1 : 0
-  provider   = ibm.source
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_addons.existing_cluster_addons]
+  count             = var.cluster_name_id != null ? 1 : 0
+  provider          = ibm.source
+  cluster           = var.cluster_name_id
+  manage_all_addons = false
+  depends_on        = [data.ibm_container_vpc_cluster.vpc_cluster_data]
 
-  dynamic "addons" {
-    for_each = local.merged_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
   }
 
   lifecycle {

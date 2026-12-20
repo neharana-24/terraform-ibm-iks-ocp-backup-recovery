@@ -740,7 +740,7 @@ run "cross_region_brs_multi_region_clusters_and_toggles" {
   }
 
   assert {
-    condition     = length(data.ibm_container_addons.source_cluster_addons) == 0 && length(ibm_container_addons.source_cluster_addons) == 0
+    condition     = length(ibm_container_addons.source_cluster_addons) == 0
     error_message = "Expected VPC Block CSI addon management to be skipped when manage_vpc_block_csi_addon = false."
   }
 
@@ -919,4 +919,53 @@ run "policy_worm_extended_retention_without_data_lock_fails" {
   }
 
   expect_failures = [var.policies]
+}
+
+run "vpc_block_csi_addon_manage_all_addons_false" {
+  command = plan
+
+  variables {
+    manage_vpc_block_csi_addon   = true
+    vpc_block_csi_driver_version = "5.2"
+  }
+
+  assert {
+    condition     = length(ibm_container_addons.source_cluster_addons) == 1
+    error_message = "Expected ibm_container_addons.source_cluster_addons to be created for VPC cluster when manage_vpc_block_csi_addon = true."
+  }
+
+  assert {
+    condition     = ibm_container_addons.source_cluster_addons[0].manage_all_addons == false
+    error_message = "Expected manage_all_addons = false so unrelated addons (e.g. ODF, vpc-file-csi-driver) and their parameters_json are preserved."
+  }
+
+  assert {
+    condition     = length(ibm_container_addons.source_cluster_addons[0].addons) == 1 && one(ibm_container_addons.source_cluster_addons[0].addons).name == "vpc-block-csi-driver"
+    error_message = "Expected only vpc-block-csi-driver to be declared in source_cluster_addons."
+  }
+}
+
+run "iks_source_with_vpc_file_dsc_storage_class_cov34" {
+  command = plan
+
+  variables {
+    source_kube_type           = "kubernetes"
+    source_connection_env_type = "kIksVpc"
+    source_dsc_storage_class   = "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+  }
+
+  assert {
+    condition     = local.is_vpc == true && local.is_classic == false
+    error_message = "Expected IKS VPC source cluster to resolve local.is_vpc = true and local.is_classic = false."
+  }
+
+  assert {
+    condition     = var.source_dsc_storage_class == "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+    error_message = "Expected source_dsc_storage_class to accept VPC File StorageClass for IKS source cluster."
+  }
+
+  assert {
+    condition     = length(ibm_container_addons.source_cluster_addons) == 1 && ibm_container_addons.source_cluster_addons[0].manage_all_addons == false
+    error_message = "Expected source_cluster_addons to preserve vpc-file-csi-driver via manage_all_addons = false."
+  }
 }

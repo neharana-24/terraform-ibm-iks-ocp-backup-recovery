@@ -195,8 +195,12 @@ data "ibm_container_cluster_config" "cluster_config" {
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
 }
 
-# Sleep to allow RBAC sync on cluster and wait for ocp_base (which manages the
-# vpc-block-csi-driver addon) to fully complete before the backup module starts.
+# Sleep to allow RBAC sync on cluster and give the default vpc-block-csi-driver
+# addon a brief settling buffer before the backup module starts.
+# NOTE: Clusters enabling vpc-file-csi-driver or openshift-data-foundation (ODF)
+# should explicitly verify addon data-plane readiness (CSI controllers, node
+# DaemonSets, StorageClasses, and ODF StorageCluster/ocs-storagecluster phase=Ready)
+# before applying the backup/recovery module.
 resource "time_sleep" "wait_operators" {
   depends_on = [
     data.ibm_container_cluster_config.cluster_config,
