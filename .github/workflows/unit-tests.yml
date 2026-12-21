@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -35,12 +35,20 @@ jobs:
           terraform init -backend=false
           terraform test -test-directory=tests/unit
 
+      - name: Validate test fixtures and resources
+        run: |
+          for dir in tests/resources tests/fixtures/restore-hooks; do
+            echo "=== Validating ${dir} ==="
+            terraform -chdir="${dir}" init -backend=false
+            terraform -chdir="${dir}" validate
+          done
+
   script-unit-tests:
     name: Shell Script Unit Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run shellcheck on test suite
         run: shellcheck -x tests/scripts/test_scripts.sh
