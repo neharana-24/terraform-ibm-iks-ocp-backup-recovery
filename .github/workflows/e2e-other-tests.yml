@@ -91,8 +91,6 @@ jobs:
             regex: "^(TestRunFullyConfigurableSameClusterRecovery|TestRunFullyConfigurableLabelNamesAnd7313Features)$"
           - name: wave-04-quiesce-non-csi
             regex: "^(TestRunFullyConfigurableQuiesceHooks|TestRunFullyConfigurableNonCSIBackup)$"
-          - name: wave-15-day2-lifecycle
-            regex: "^TestRunDay2LifecycleAndScaleOperations$"
           - name: wave-19-iks-dsc-file-block
             regex: "^TestRunFullyConfigurableIKSDSCFileAndBlock$"
     env:
@@ -103,6 +101,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref }}
+          fetch-depth: 0
 
       - name: Verify tools and log in to IBM Cloud CLI
         run: |

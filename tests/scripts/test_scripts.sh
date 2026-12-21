@@ -595,6 +595,45 @@ wait_out=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" 
 unset IBMCLOUD_API_KEY
 assert_eq "wait_for_backup_run SucceededWithWarning exits 0" "0" "$rc"
 assert_eq "wait_for_backup_run SucceededWithWarning snapshot_id" "snap-warn-003" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+
+# 8e. IGNORE_SNAPSHOT_ID skips the previous snapshot ID and waits for a newer run
+IGNORE_POLL_FILE="$MOCK_DIR/ignore_poll_count"
+echo "0" > "$IGNORE_POLL_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    c=\$(cat "$IGNORE_POLL_FILE")
+    c=\$((c + 1))
+    echo "\$c" > "$IGNORE_POLL_FILE"
+    if [[ "\$c" -eq 1 ]]; then
+      printf '{"runs":[{"id":"run-old","objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-old-001"}]}}]}]}\n200'
+    else
+      printf '{"runs":[{"id":"run-new","objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-new-002"}]}}]},{"id":"run-old","objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-old-001"}]}}]}]}\n200'
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" IGNORE_SNAPSHOT_ID="snap-old-001" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID exits 0" "0" "$rc"
+assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID returns newer snapshot_id" "snap-new-002" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID polled twice" "2" "$(cat "$IGNORE_POLL_FILE")"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################

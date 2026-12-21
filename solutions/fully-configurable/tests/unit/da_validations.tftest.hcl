@@ -969,3 +969,30 @@ run "iks_source_with_vpc_file_dsc_storage_class_cov34" {
     error_message = "Expected source_cluster_addons to preserve vpc-file-csi-driver via manage_all_addons = false."
   }
 }
+
+run "full_backup_recovery_explicit_namespace_pg_snapshot_lookup" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    recovery_type       = "same-cluster"
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "explicit-ns-pg"
+        policy_name = "Basic"
+        objects     = [{ name = "my-app-ns" }]
+      }
+    ]
+  }
+
+  assert {
+    condition     = local.recovery_pg_first_object_name == "my-app-ns"
+    error_message = "Expected local.recovery_pg_first_object_name to resolve to the explicit namespace object name."
+  }
+
+  assert {
+    condition     = length(data.ibm_backup_recovery_object_snapshots.latest) == 1
+    error_message = "Expected data.ibm_backup_recovery_object_snapshots.latest to be planned for full_backup_recovery."
+  }
+}

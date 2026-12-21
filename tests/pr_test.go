@@ -226,33 +226,30 @@ func waitForClusterAddonsReady(t *testing.T, kubeconfig string, opts clusterAddo
 	}
 
 	// 3. OpenShift Data Foundation (optional, 3-zone ROKS).
+	// Aligned with iks-roks-e2e validate-cluster-addons.sh: gate on ODF StorageClasses,
+	// StorageCluster phase == Ready, and running Ceph MON/OSD pods. Log odf-operator
+	// CSV phase as informational rather than blocking (some ODF installs do not surface
+	// an odf-operator CSV name matching that substring in openshift-storage).
 	if opts.EnableODF {
 		t.Log("Validating openshift-data-foundation data-plane readiness (up to 40m)...")
 		odfReady := false
 		var lastODFStatus string
 		for attempt := 1; attempt <= 80; attempt++ {
-			csvOut, csvErr := kubectl("-n", "openshift-storage", "get", "csv", "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.phase}{\"\\n\"}{end}")
-			hasSucceededODFCSV := false
-			if csvErr == nil {
-				for _, line := range strings.Split(csvOut, "\n") {
-					if strings.Contains(line, "odf-operator") && strings.HasSuffix(strings.TrimSpace(line), "=Succeeded") {
-						hasSucceededODFCSV = true
-						break
-					}
-				}
+			csvOut, _ := kubectl("-n", "openshift-storage", "get", "csv", "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.phase}{\"\\n\"}{end}")
+			csvInfo := strings.TrimSpace(strings.ReplaceAll(csvOut, "\n", ", "))
+			if csvInfo == "" {
+				csvInfo = "<none>"
 			}
-			if !hasSucceededODFCSV {
-				lastODFStatus = fmt.Sprintf("odf-operator CSV not Succeeded yet (err=%v, out=%q)", csvErr, csvOut)
+			if scOut, scErr := kubectl("get", "storageclass", "ocs-storagecluster-ceph-rbd", "ocs-storagecluster-cephfs"); scErr != nil {
+				lastODFStatus = fmt.Sprintf("ODF storageclasses missing: %s (csv=%s)", scOut, csvInfo)
 			} else if phaseOut, phaseErr := kubectl("-n", "openshift-storage", "get", "storagecluster", "ocs-storagecluster", "-o", "jsonpath={.status.phase}"); phaseErr != nil || strings.TrimSpace(phaseOut) != "Ready" {
-				lastODFStatus = fmt.Sprintf("StorageCluster/ocs-storagecluster phase=%q (err=%v)", phaseOut, phaseErr)
+				lastODFStatus = fmt.Sprintf("StorageCluster/ocs-storagecluster phase=%q (err=%v, csv=%s)", phaseOut, phaseErr, csvInfo)
 			} else if monOut, monErr := kubectl("-n", "openshift-storage", "get", "pods", "-l", "app=rook-ceph-mon", "--field-selector=status.phase=Running", "-o", "name"); monErr != nil || strings.TrimSpace(monOut) == "" {
-				lastODFStatus = fmt.Sprintf("no Running rook-ceph-mon pods yet (err=%v)", monErr)
+				lastODFStatus = fmt.Sprintf("no Running rook-ceph-mon pods yet (err=%v, csv=%s)", monErr, csvInfo)
 			} else if osdOut, osdErr := kubectl("-n", "openshift-storage", "get", "pods", "-l", "app=rook-ceph-osd", "--field-selector=status.phase=Running", "-o", "name"); osdErr != nil || strings.TrimSpace(osdOut) == "" {
-				lastODFStatus = fmt.Sprintf("no Running rook-ceph-osd pods yet (err=%v)", osdErr)
-			} else if scOut, scErr := kubectl("get", "storageclass", "ocs-storagecluster-ceph-rbd", "ocs-storagecluster-cephfs"); scErr != nil {
-				lastODFStatus = fmt.Sprintf("ODF storageclasses missing: %s", scOut)
+				lastODFStatus = fmt.Sprintf("no Running rook-ceph-osd pods yet (err=%v, csv=%s)", osdErr, csvInfo)
 			} else {
-				t.Logf("openshift-data-foundation is ready (attempt %d/80)", attempt)
+				t.Logf("openshift-data-foundation is ready (attempt %d/80, csv=%s)", attempt, csvInfo)
 				odfReady = true
 				break
 			}
@@ -260,6 +257,12 @@ func waitForClusterAddonsReady(t *testing.T, kubeconfig string, opts clusterAddo
 			time.Sleep(30 * time.Second)
 		}
 		if !odfReady {
+			if diagOut, _ := kubectl("-n", "openshift-storage", "get", "storagecluster,csv,pods", "-o", "wide"); diagOut != "" {
+				t.Logf("[diag] openshift-storage resources:\n%s", diagOut)
+			}
+			if scDiag, _ := kubectl("get", "sc"); scDiag != "" {
+				t.Logf("[diag] cluster storageclasses:\n%s", scDiag)
+			}
 			return fmt.Errorf("openshift-data-foundation did not become ready within 40m: %s", lastODFStatus)
 		}
 	}

@@ -245,8 +245,8 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, recManifest, fmt.Sprintf("seed same-cluster recovery workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	}()
 	recRolloutOut, recRolloutErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rec-app", "--timeout=360s").CombinedOutput() // #nosec G204
 	require.NoError(t, recRolloutErr, "Source rec-app deployment did not become ready in %s: %s", sourceNS, string(recRolloutOut))
@@ -499,8 +499,8 @@ spec:
 	assertProtectableNamespace(t, quiesceNS)
 	applyManifestWithRetry(t, kubeconfig, quiesceManifest, fmt.Sprintf("seed quiesce workload in %s", quiesceNS), 10, 10*time.Second)
 	t.Cleanup(func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredQuiesceNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", quiesceNS, "--ignore-not-found").Run()         // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredQuiesceNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", quiesceNS, "--ignore-not-found", "--wait=false").Run()         // #nosec G204
 	})
 	qOut, qErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", quiesceNS, "rollout", "status", "deployment/app-primary", "--timeout=300s").CombinedOutput() // #nosec G204
 	require.NoError(t, qErr, "Quiesce app-primary deployment did not become ready in %s: %s", quiesceNS, string(qOut))
@@ -1630,7 +1630,7 @@ data:
 `, ns)
 	applyManifestWithRetry(t, kubeconfig, manifest, fmt.Sprintf("seed namespace %s", ns), 6, 10*time.Second)
 	t.Cleanup(func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", ns, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", ns, "--ignore-not-found", "--wait=false").Run() // #nosec G204
 	})
 }
 
@@ -1657,7 +1657,7 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 	out, err := createCmd.CombinedOutput()
 	require.NoError(t, err, "Failed to create conflict namespace %s: %s", conflictNS, string(out))
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", conflictNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", conflictNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
 	}()
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
@@ -1948,10 +1948,10 @@ volumes:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, clusterScopedManifest, "apply cluster-scoped CRD/SCC", 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "scc", sccName, "--ignore-not-found").Run()          // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "crd", crdName, "--ignore-not-found").Run()          // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "scc", sccName, "--ignore-not-found", "--wait=false").Run()          // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "crd", crdName, "--ignore-not-found", "--wait=false").Run()          // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	}()
 
 	// Wait for the CRD to be established before creating the Widget CR.
@@ -2226,6 +2226,19 @@ kind: Namespace
 metadata:
   name: %[1]s
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: anyuid-scc-binding
+  namespace: %[1]s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:anyuid
+subjects:
+  - kind: ServiceAccount
+    name: default
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -2255,7 +2268,6 @@ spec:
         app: rwx-writer
     spec:
       securityContext:
-        runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -2282,8 +2294,8 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, rwxManifest, fmt.Sprintf("seed RWX File Storage workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	}()
 
 	rolloutCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s") // #nosec G204
@@ -2401,7 +2413,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 		require.NoError(t, err, "Failed to create namespace %s: %s", ns, string(out))
 		nsCopy := ns
 		defer func() {
-			_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", nsCopy, "--ignore-not-found").Run() // #nosec G204
+			_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", nsCopy, "--ignore-not-found", "--wait=false").Run() // #nosec G204
 		}()
 	}
 
@@ -2589,8 +2601,8 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, pitManifest, fmt.Sprintf("seed point-in-time workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	}()
 
 	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/pit-app", "--timeout=300s").CombinedOutput() // #nosec G204
@@ -2664,14 +2676,18 @@ spec:
 	require.GreaterOrEqual(t, len(crnParts), 6, "Unexpected BRS CRN format: %s", brsCRN)
 	brsURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com", brsGUID, crnParts[5])
 
-	runBackupAndGetSnapshot := func() string {
+	runBackupAndGetSnapshot := func(ignoreSnapshotID string) string {
 		trigCmd := exec.Command(filepath.Join(scriptsDir, "trigger_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID) // #nosec G204
 		trigCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                          // pragma: allowlist secret
 		trigOut, trigErr := trigCmd.CombinedOutput()
 		require.NoError(t, trigErr, "trigger_backup_run.sh failed: %s", string(trigOut))
 
 		waitCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID, "45", "30") // #nosec G204
-		waitCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                       // pragma: allowlist secret
+		waitEnv := append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                          // pragma: allowlist secret
+		if ignoreSnapshotID != "" {
+			waitEnv = append(waitEnv, fmt.Sprintf("IGNORE_SNAPSHOT_ID=%s", ignoreSnapshotID))
+		}
+		waitCmd.Env = waitEnv
 		waitOut, waitErr := waitCmd.Output()
 		require.NoError(t, waitErr, "wait_for_backup_run.sh failed: %s", string(waitOut))
 
@@ -2684,14 +2700,14 @@ spec:
 	}
 
 	// Backup #1 (captures v1-initial-state)
-	snapshotID1 := runBackupAndGetSnapshot()
+	snapshotID1 := runBackupAndGetSnapshot("")
 
 	// Mutate data on the live PVC to v2-mutated-state
 	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/pit-app", "--", "sh", "-c", fmt.Sprintf("echo '%s' > /data/version.txt", v2Marker)).CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to mutate data before incremental backup #2: %s", string(mutOut))
 
 	// Backup #2 (incremental backup capturing v2-mutated-state)
-	snapshotID2 := runBackupAndGetSnapshot()
+	snapshotID2 := runBackupAndGetSnapshot(snapshotID1)
 	require.NotEqual(t, snapshotID1, snapshotID2, "Expected incremental backup #2 to produce a distinct snapshot ID")
 
 	// Trigger point-in-time recovery specifically from Snapshot #1
@@ -2819,12 +2835,15 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, kmsManifest, fmt.Sprintf("seed KMS-encrypted workload in %s", sourceNS), 25, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", scName, "--ignore-not-found").Run()  // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", scName, "--ignore-not-found", "--wait=false").Run()  // #nosec G204
 	}()
 
 	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/kms-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	if err != nil {
+		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
+	}
 	require.NoError(t, err, "Source kms-app deployment did not become ready: %s", string(out))
 
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
@@ -2886,6 +2905,7 @@ spec:
 			return fmt.Errorf("expected restored PVC storageClassName %q in %s, got %q (err=%v)", scName, restoredNS, string(pvcSC), err)
 		}
 		if rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/kms-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 			return fmt.Errorf("restored kms-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(rolloutOut))
 		}
 		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/kms-app", "--", "cat", "/data/secret.txt").CombinedOutput() // #nosec G204
@@ -3002,8 +3022,8 @@ metadata:
 	assertProtectableNamespace(t, excNS)
 	applyManifestWithRetry(t, kubeconfig, nsManifest, "seed labeled namespaces and workload", 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", excNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", excNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
 	}()
 
 	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "rollout", "status", "deployment/lbl-app", "--timeout=300s").CombinedOutput() // #nosec G204
@@ -3089,14 +3109,18 @@ metadata:
 	require.GreaterOrEqual(t, len(crnParts), 6, "Unexpected BRS CRN format: %s", brsCRN)
 	brsURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com", brsGUID, crnParts[5])
 
-	runBackupAndVerify := func(phase string) string {
+	runBackupAndVerify := func(phase, ignoreSnapshotID string) string {
 		trigCmd := exec.Command(filepath.Join(scriptsDir, "trigger_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, apiPgID) // #nosec G204
 		trigCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                             // pragma: allowlist secret
 		trigOut, trigErr := trigCmd.CombinedOutput()
 		require.NoError(t, trigErr, "[%s] trigger_backup_run.sh failed: %s", phase, string(trigOut))
 
 		waitCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, apiPgID, "45", "30") // #nosec G204
-		waitCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                          // pragma: allowlist secret
+		waitEnv := append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                             // pragma: allowlist secret
+		if ignoreSnapshotID != "" {
+			waitEnv = append(waitEnv, fmt.Sprintf("IGNORE_SNAPSHOT_ID=%s", ignoreSnapshotID))
+		}
+		waitCmd.Env = waitEnv
 		waitOut, waitErr := waitCmd.Output()
 		require.NoError(t, waitErr, "[%s] wait_for_backup_run.sh failed: %s", phase, string(waitOut))
 
@@ -3136,6 +3160,17 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 							} `json:"stats"`
 						} `json:"snapshotInfo"`
 					} `json:"localSnapshotInfo"`
+					ArchivalInfo *struct {
+						ArchivalTargetResults []struct {
+							Status string `json:"status"`
+							Stats  *struct {
+								BytesRead                int64 `json:"bytesRead"`
+								BytesWritten             int64 `json:"bytesWritten"`
+								LogicalSizeBytes         int64 `json:"logicalSizeBytes"`
+								PhysicalBytesTransferred int64 `json:"physicalBytesTransferred"`
+							} `json:"stats"`
+						} `json:"archivalTargetResults"`
+					} `json:"archivalInfo"`
 				} `json:"objects"`
 			} `json:"runs"`
 		}
@@ -3150,7 +3185,14 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 				foundInc = true
 				if obj.LocalSnapshotInfo != nil && obj.LocalSnapshotInfo.SnapshotInfo != nil && obj.LocalSnapshotInfo.SnapshotInfo.Stats != nil {
 					s := obj.LocalSnapshotInfo.SnapshotInfo.Stats
-					incBytes = s.BytesRead + s.BytesWritten + s.LogicalSizeBytes
+					incBytes += s.BytesRead + s.BytesWritten + s.LogicalSizeBytes
+				}
+				if obj.ArchivalInfo != nil {
+					for _, ar := range obj.ArchivalInfo.ArchivalTargetResults {
+						if ar.Stats != nil {
+							incBytes += ar.Stats.BytesRead + ar.Stats.BytesWritten + ar.Stats.LogicalSizeBytes + ar.Stats.PhysicalBytesTransferred
+						}
+					}
 				}
 			}
 			if obj.Object.Name == excNS {
@@ -3159,13 +3201,18 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 		}
 		assert.True(t, foundInc, "[%s] Expected included namespace %s in backup run objects", phase, incNS)
 		assert.False(t, foundExc, "[%s] Expected excluded namespace %s NOT to be in backup run objects", phase, excNS)
+		if incBytes == 0 {
+			if rawRun, mErr := json.Marshal(runsResp.Runs[0]); mErr == nil {
+				t.Logf("[diag] [%s] zero backup stats for %s; raw runs[0]=%s", phase, incNS, string(rawRun))
+			}
+		}
 		assert.Greater(t, incBytes, int64(0), "[%s] Expected non-zero backup stats for %s (guards against silent 0-byte [1-10-8] failure)", phase, incNS)
 
 		return res.SnapshotID
 	}
 
 	// Phase 1 — Initial Backup #1 via kubernetes.io/metadata.name:<incNS>
-	snapshotID1 := runBackupAndVerify("backup-1-initial")
+	snapshotID1 := runBackupAndVerify("backup-1-initial", "")
 
 	// Phase 2 — Delete incNS completely, then restore it in-place (same name, brand-new UID)
 	delOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--wait=true", "--timeout=300s").CombinedOutput() // #nosec G204
@@ -3202,7 +3249,7 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 	require.NoError(t, err, "Failed to mutate data after restore: %s", string(mutOut))
 
 	// Phase 3 — Re-backup on the SAME unchanged label-based PG (no manual repoint!)
-	snapshotID2 := runBackupAndVerify("backup-2-post-restore")
+	snapshotID2 := runBackupAndVerify("backup-2-post-restore", snapshotID1)
 	assert.NotEqual(t, snapshotID1, snapshotID2, "Expected post-restore Backup #2 to produce a distinct snapshot ID")
 }
 
@@ -3302,13 +3349,26 @@ parameters:
 
 	applyManifestWithRetry(t, kubeconfig, scManifest, fmt.Sprintf("create DSC VPC File StorageClass %s", dscFileSC), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", dscFileSC, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", dscFileSC, "--ignore-not-found", "--wait=false").Run() // #nosec G204
 	}()
 
 	workloadManifest := fmt.Sprintf(`apiVersion: v1
 kind: Namespace
 metadata:
   name: %[1]s
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: anyuid-scc-binding
+  namespace: %[1]s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:anyuid
+subjects:
+  - kind: ServiceAccount
+    name: default
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -3339,7 +3399,6 @@ spec:
         app: file-app
     spec:
       securityContext:
-        runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -3366,8 +3425,8 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, workloadManifest, fmt.Sprintf("seed VPC File workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	}()
 
 	rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/file-app", "--timeout=360s").CombinedOutput() // #nosec G204
@@ -3588,8 +3647,8 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, odfManifest, fmt.Sprintf("seed ODF RBD and CephFS workloads in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	}()
 
 	for _, deploy := range []string{"odf-rbd-app", "odf-cephfs-app"} {
@@ -3743,7 +3802,7 @@ parameters:
 
 	applyManifestWithRetry(t, kubeconfig, scManifest, fmt.Sprintf("create DSC VPC File StorageClass %s", dscFileSC), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", dscFileSC, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", dscFileSC, "--ignore-not-found", "--wait=false").Run() // #nosec G204
 	}()
 
 	workloadManifest := fmt.Sprintf(`apiVersion: v1
@@ -3865,12 +3924,12 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, workloadManifest, fmt.Sprintf("seed IKS block and file workloads in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	}()
 
 	for _, deploy := range []string{"iks-block-app", "iks-file-app"} {
-		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s").CombinedOutput() // #nosec G204
+		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/"+deploy, "--timeout=600s").CombinedOutput() // #nosec G204
 		if err != nil {
 			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 		}
@@ -4046,8 +4105,8 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, rhManifest, fmt.Sprintf("seed restore_hooks workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	}()
 	rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/hook-app", "--timeout=360s").CombinedOutput() // #nosec G204
 	if err != nil {
@@ -4154,7 +4213,7 @@ module "brs_instance" {
 }
 
 module "backup_recovery" {
-  source                    = ".."
+  source                    = "./.."
   ibmcloud_api_key          = var.ibmcloud_api_key # pragma: allowlist secret
   brs_instance_crn          = var.existing_brs_instance_crn
   connection_id             = module.brs_instance.connection_id

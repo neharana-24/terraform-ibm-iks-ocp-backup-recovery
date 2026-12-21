@@ -701,13 +701,41 @@ resource "time_sleep" "wait_for_snapshot_visibility" {
   create_duration = "60s"
 }
 
-# Cluster-level object ID for the snapshot lookup. Same IKS/OCP match rule as
-# the root module's cluster_nodes local: IKS uses the cluster node's own
-# protection_source[0].id, OCP uses a namespace child's parent_id.
+# Object ID for the snapshot lookup. Prefer an explicit namespace object from
+# the recovery protection group (BRS stores Kubernetes object snapshots on the
+# protected namespace/object ID as well as or instead of the cluster node), then
+# fall back to the cluster-level node ID using the same IKS/OCP match rule as
+# the root module's cluster_nodes local.
 locals {
-  snapshot_source_id = tostring(tonumber(split("::", module.protect_cluster.source_registration_id)[1]))
+  snapshot_source_id            = tostring(tonumber(split("::", module.protect_cluster.source_registration_id)[1]))
+  recovery_pg_obj               = local.recovery_pg_name != null ? try([for pg in coalesce(var.protection_groups, []) : pg if pg.name == local.recovery_pg_name][0], null) : null
+  recovery_pg_first_object_id   = try(tonumber(local.recovery_pg_obj.objects[0].id), null)
+  recovery_pg_first_object_name = try(local.recovery_pg_obj.objects[0].name, null)
 
-  snapshot_object_id = try(flatten([
+  snapshot_namespace_object_id = local.recovery_pg_first_object_name != null ? try(flatten([
+    for env in try(module.protect_cluster.protection_sources.protection_sources, []) : [
+      for cluster_node in(env.nodes != null ? env.nodes : []) : [
+        for ns_node in(cluster_node.nodes != null ? cluster_node.nodes : []) :
+        tonumber(ns_node.protection_source[0].id)
+        if ns_node.protection_source != null &&
+        length(ns_node.protection_source) > 0 &&
+        try(ns_node.protection_source[0].name, "") == local.recovery_pg_first_object_name
+      ]
+      if cluster_node.protection_source != null && length(cluster_node.protection_source) > 0 && (
+        # IKS path — source_id is the cluster node's own object ID
+        tostring(cluster_node.protection_source[0].id) == local.snapshot_source_id ||
+        # OCP path — source_id appears as parent_id on one of the cluster's namespace children
+        anytrue([
+          for namespace_node in(cluster_node.nodes != null ? cluster_node.nodes : []) :
+          namespace_node.protection_source != null &&
+          length(namespace_node.protection_source) > 0 &&
+          tostring(try(namespace_node.protection_source[0].parent_id, "")) == local.snapshot_source_id
+        ])
+      )
+    ]
+  ])[0], null) : null
+
+  snapshot_cluster_object_id = try(flatten([
     for env in try(module.protect_cluster.protection_sources.protection_sources, []) : [
       for cluster_node in(env.nodes != null ? env.nodes : []) :
       tonumber(cluster_node.protection_source[0].id)
@@ -724,6 +752,12 @@ locals {
       )
     ]
   ])[0], null)
+
+  snapshot_object_id = try(coalesce(
+    local.recovery_pg_first_object_id,
+    local.snapshot_namespace_object_id,
+    local.snapshot_cluster_object_id
+  ), null)
 }
 
 # Snapshots of the cluster object taken by the backup run that wait_for_backup
@@ -740,7 +774,7 @@ data "ibm_backup_recovery_object_snapshots" "latest" {
 
   lifecycle {
     postcondition {
-      condition     = length(self.snapshots) > 0
+      condition     = length(coalesce(self.snapshots, [])) > 0
       error_message = "No snapshot found for object ${coalesce(local.snapshot_object_id, "unknown")} after the backup run. Increase the wait or check BRS."
     }
   }

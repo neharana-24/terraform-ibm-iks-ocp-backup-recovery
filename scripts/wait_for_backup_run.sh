@@ -100,7 +100,9 @@ latest_snapshot_id() {
   local body=$1
   # Find the first successful (Succeeded or SucceededWithWarning) snapshot ID.
   # Only return snapshots from completed backups, not running ones.
-  echo "$body" | jq -r '
+  # When IGNORE_SNAPSHOT_ID is set (e.g. sequential backups in PIT/label tests),
+  # skip that prior snapshot ID so polling waits for a newly completed backup run.
+  echo "$body" | jq -r --arg ignore "${IGNORE_SNAPSHOT_ID:-}" '
     def is_ok: (. // "") | test("^(Succeeded|SucceededWithWarning)$");
     [
       .runs[]? |
@@ -130,7 +132,7 @@ latest_snapshot_id() {
           (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
         ))
       )
-    ] | map(select(. != null and . != "")) | .[0] // empty
+    ] | map(select(. != null and . != "" and . != $ignore)) | .[0] // empty
   '
 }
 
