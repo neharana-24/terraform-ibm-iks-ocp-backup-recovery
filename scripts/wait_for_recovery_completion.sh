@@ -26,6 +26,8 @@ ENDPOINT_TYPE=$3
 # shellcheck disable=SC2034  # Used in error messages and file paths
 INSTANCE_ID=$4
 RECOVERY_ID=$5
+# Strip any composite "<tenant>::" prefix returned by terraform-provider-ibm resource IDs.
+API_RECOVERY_ID="${RECOVERY_ID#*::}"
 TIMEOUT_MINUTES=${6:-30}
 POLL_INTERVAL_SECONDS=${7:-30}
 BINARIES_PATH=${8:-/tmp}
@@ -34,6 +36,7 @@ export PATH="${PATH}:${BINARIES_PATH}"
 
 echo "=== Waiting for Recovery Completion ===" >&2
 echo "Recovery ID: ${RECOVERY_ID}" >&2
+echo "Recovery ID (for API): ${API_RECOVERY_ID}" >&2
 echo "Timeout: ${TIMEOUT_MINUTES} minutes" >&2
 echo "Poll Interval: ${POLL_INTERVAL_SECONDS} seconds" >&2
 
@@ -64,7 +67,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 
   # Get recovery status
   response=$(curl --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-connrefused \
-    -s -w "\n%{http_code}" -X GET "${URL}/v2/data-protect/recoveries/${RECOVERY_ID}" \
+    -s -w "\n%{http_code}" -X GET "${URL}/v2/data-protect/recoveries/${API_RECOVERY_ID}" \
     -H "Authorization: Bearer ${IAM_TOKEN}" \
     -H "X-IBM-Tenant-Id: ${TENANT}" \
     -H "Accept: application/json") || response=$'\n000'
@@ -72,7 +75,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   http_code=$(echo "$response" | tail -n1)
   body=$(echo "$response" | sed '$d')
 
-  vlog "GET /v2/data-protect/recoveries/${RECOVERY_ID} → HTTP ${http_code}" "${body}"
+  vlog "GET /v2/data-protect/recoveries/${API_RECOVERY_ID} → HTTP ${http_code}" "${body}"
 
   # HTTP 000 means curl could not connect at all (DNS failure, network not ready,
   # BRS endpoint not yet reachable). Treat it as a retryable transient error.

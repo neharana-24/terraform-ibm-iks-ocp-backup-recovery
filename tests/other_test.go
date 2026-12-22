@@ -4,6 +4,7 @@ package test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -2269,8 +2270,6 @@ spec:
     spec:
       securityContext:
         runAsUser: 0
-        seccompProfile:
-          type: RuntimeDefault
       containers:
         - name: writer
           image: icr.io/ext/cohesity/busybox:latest
@@ -2774,6 +2773,7 @@ parameters:
   billingType: hourly
   encrypted: "true"
   encryptionKey: "%[2]s"
+  csi.storage.k8s.io/fstype: "ext4"
 ---
 apiVersion: v1
 kind: Namespace
@@ -3274,25 +3274,25 @@ func dumpNamespaceDiagnostics(t *testing.T, kubeconfig, ns string) {
 	}
 }
 
-// verifyDSCPVCAndPod verifies that the DSC PVC (data-dsc-0) is Bound on the
+// verifyDSCPVCAndPod verifies that the DSC PVC (primary-vol-dsc-0) is Bound on the
 // expected StorageClass and CSI driver, and that pod dsc-0 is Ready.
 func verifyDSCPVCAndPod(t *testing.T, kubeconfig, dscNS, expectedSC, expectedCSIDriver string) error {
 	t.Helper()
 
-	phaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "data-dsc-0", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+	phaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
 	if err != nil || strings.TrimSpace(string(phaseOut)) != "Bound" {
-		return fmt.Errorf("expected DSC PVC data-dsc-0 in %s to be Bound, got %q (err=%v)", dscNS, string(phaseOut), err)
+		return fmt.Errorf("expected DSC PVC primary-vol-dsc-0 in %s to be Bound, got %q (err=%v)", dscNS, string(phaseOut), err)
 	}
 
-	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "data-dsc-0", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
 	if err != nil || strings.TrimSpace(string(scOut)) != expectedSC {
 		return fmt.Errorf("expected DSC PVC storageClassName %q in %s, got %q (err=%v)", expectedSC, dscNS, string(scOut), err)
 	}
 
-	pvNameOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "data-dsc-0", "-o", "jsonpath={.spec.volumeName}").CombinedOutput() // #nosec G204
+	pvNameOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.volumeName}").CombinedOutput() // #nosec G204
 	pvName := strings.TrimSpace(string(pvNameOut))
 	if err != nil || pvName == "" {
-		return fmt.Errorf("expected non-empty volumeName for data-dsc-0 in %s, got %q (err=%v)", dscNS, pvName, err)
+		return fmt.Errorf("expected non-empty volumeName for primary-vol-dsc-0 in %s, got %q (err=%v)", dscNS, pvName, err)
 	}
 
 	driverOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "pv", pvName, "-o", "jsonpath={.spec.csi.driver}").CombinedOutput() // #nosec G204
@@ -3305,7 +3305,7 @@ func verifyDSCPVCAndPod(t *testing.T, kubeconfig, dscNS, expectedSC, expectedCSI
 		return fmt.Errorf("expected DSC pod dsc-0 in %s Ready=True, got %q (err=%v)", dscNS, string(readyOut), err)
 	}
 
-	t.Logf("Verified DSC PVC data-dsc-0 (Bound, sc=%s, driver=%s) and pod dsc-0 (Ready=True) in %s", expectedSC, expectedCSIDriver, dscNS)
+	t.Logf("Verified DSC PVC primary-vol-dsc-0 (Bound, sc=%s, driver=%s) and pod dsc-0 (Ready=True) in %s", expectedSC, expectedCSIDriver, dscNS)
 	return nil
 }
 
@@ -3401,8 +3401,6 @@ spec:
     spec:
       securityContext:
         runAsUser: 0
-        seccompProfile:
-          type: RuntimeDefault
       containers:
         - name: app
           image: icr.io/ext/cohesity/busybox:latest
@@ -3454,6 +3452,7 @@ spec:
 	}
 	vars = append(vars,
 		testschematic.TestSchematicTerraformVar{Name: "source_dsc_storage_class", Value: dscFileSC, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_helm_timeout", Value: "1200", DataType: "number"},
 		testschematic.TestSchematicTerraformVar{
 			Name:     "protection_groups",
 			DataType: "list(object)",
@@ -3678,6 +3677,8 @@ spec:
 	}
 	vars = append(vars,
 		testschematic.TestSchematicTerraformVar{Name: "source_dsc_storage_class", Value: odfRBDSC, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "source_create_dsc_worker_pool", Value: "false", DataType: "bool"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_helm_timeout", Value: "1200", DataType: "number"},
 		testschematic.TestSchematicTerraformVar{
 			Name:     "protection_groups",
 			DataType: "list(object)",
@@ -3702,7 +3703,6 @@ spec:
 		List: []string{
 			"module.source_cluster_prep.helm_release.data_source_connector[0]",
 			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
 			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
 			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
 			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
@@ -3960,6 +3960,7 @@ spec:
 	}
 	vars = append(vars,
 		testschematic.TestSchematicTerraformVar{Name: "source_dsc_storage_class", Value: dscFileSC, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_helm_timeout", Value: "1200", DataType: "number"},
 		testschematic.TestSchematicTerraformVar{
 			Name:     "protection_groups",
 			DataType: "list(object)",
@@ -4133,6 +4134,7 @@ spec:
 		"recoveries":                []map[string]interface{}{},
 	}
 
+	recoveryName := fmt.Sprintf("%s-rh-restore", prefix)
 	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: harnessDir,
 		Vars:         baseVars,
@@ -4142,6 +4144,8 @@ spec:
 		if t.Failed() && strings.ToLower(os.Getenv("DO_NOT_DESTROY_ON_FAILURE")) == "true" {
 			return
 		}
+		// BRS recovery audit records are immutable and reject DELETE; drop from state before destroy.
+		_, _ = terraform.RunTerraformCommandContextE(t, context.Background(), tfOpts, "state", "rm", fmt.Sprintf("module.backup_recovery.ibm_backup_recovery.recover_snapshot[%q]", recoveryName))
 		terraform.DestroyContext(t, context.Background(), tfOpts)
 	}()
 
@@ -4163,23 +4167,31 @@ spec:
 
 	waitCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID, "45", "30", "/tmp") // #nosec G204
 	waitCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                               // pragma: allowlist secret
-	waitOut, err := waitCmd.CombinedOutput()
-	require.NoError(t, err, "wait_for_backup_run.sh failed: %s", string(waitOut))
+	waitOut, err := waitCmd.Output()
+	var waitStderr string
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		waitStderr = string(exitErr.Stderr)
+	}
+	require.NoError(t, err, "wait_for_backup_run.sh failed: %s (stderr: %s)", string(waitOut), waitStderr)
 
-	var snapResult map[string]interface{}
-	waitLines := strings.Split(strings.TrimSpace(string(waitOut)), "\n")
-	require.NoError(t, json.Unmarshal([]byte(waitLines[len(waitLines)-1]), &snapResult), "Failed to parse snapshot JSON: %s", string(waitOut))
-	snapshotID, _ := snapResult["snapshot_id"].(string)
+	var snapResult struct {
+		SnapshotID string `json:"snapshot_id"`
+	}
+	require.NoError(t, json.Unmarshal(waitOut, &snapResult), "Failed to parse wait_for_backup_run.sh JSON: %s", string(waitOut))
+	snapshotID := snapResult.SnapshotID
 	require.NotEmpty(t, snapshotID, "Expected non-empty snapshot_id from wait_for_backup_run.sh")
 
 	// Phase 2 — Re-apply with recover_namespace_params + pre/post restore_hooks.
-	recoveryName := fmt.Sprintf("%s-rh-restore", prefix)
 	tfOpts.Vars["recoveries"] = []map[string]interface{}{
 		{
-			"name":        recoveryName,
-			"environment": "kKubernetes",
+			"name":                 recoveryName,
+			"snapshot_environment": "kKubernetes",
 			"kubernetes_params": map[string]interface{}{
 				"recovery_action": "RecoverNamespaces",
+				"objects": []map[string]interface{}{
+					{"snapshot_id": snapshotID},
+				},
 				"recover_namespace_params": map[string]interface{}{
 					"target_environment": "kKubernetes",
 					"kubernetes_target_params": map[string]interface{}{

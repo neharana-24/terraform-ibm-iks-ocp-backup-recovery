@@ -98,14 +98,27 @@ call_api() {
 
 latest_snapshot_id() {
   local body=$1
-  # Find the first successful (Succeeded or SucceededWithWarning) snapshot ID.
-  # Only return snapshots from completed backups, not running ones.
+  # Find the first successful snapshot ID from a COMPLETED (non-active) run.
+  # Never return a snapshot from an active run (e.g. AutoProtectK8s where an
+  # unrelated namespace finishes archival before the rest of the run completes).
   # When IGNORE_SNAPSHOT_ID is set (e.g. sequential backups in PIT/label tests),
   # skip that prior snapshot ID so polling waits for a newly completed backup run.
   echo "$body" | jq -r --arg ignore "${IGNORE_SNAPSHOT_ID:-}" '
-    def is_ok: (. // "") | test("^(Succeeded|SucceededWithWarning)$");
+    def is_ok: (. // "") | test("^(Succeeded|SucceededWithWarning|kSuccess|kWarning)$");
+    def is_active: (. // "") | test("^(Running|Accepted|Canceling|Finalizing|OnHold|kRunning|kAccepted|kCanceling|kFinalizing|kOnHold)$");
+    def run_is_active:
+      (.status | is_active) or
+      (.localBackupInfo?.status | is_active) or
+      ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
+      ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active)) or
+      ((.objects // []) | any(
+        (.localSnapshotInfo?.snapshotInfo?.status | is_active) or
+        ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
+        ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active))
+      ));
     [
       .runs[]? |
+      select(run_is_active | not) |
       (
         # Object-level archival snapshots (most common for Kubernetes)
         (.objects[]?.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
@@ -143,17 +156,47 @@ latest_run_id() {
 
 check_for_failed_run() {
   local body=$1
-  # Check if the latest run has failed
-  # Returns "FAILED" if any run has a failed status, empty otherwise
+  # Check if the latest run has terminally failed.
+  # Never abort while the run or any object/archival/replication task is active
+  # (AutoProtectK8s runs may report an individual failed namespace mid-run before
+  # completing SucceededWithWarning with valid snapshots for other namespaces).
   echo "$body" | jq -r '
     .runs[0]? |
-    if .localBackupInfo?.status == "kFailure" or
-       .localBackupInfo?.status == "kCanceled" or
-       (.objects[]?.localSnapshotInfo?.snapshotInfo?.status // "" | test("^(kFailure|kCanceled)$")) or
-       (.objects[]?.archivalInfo?.archivalTargetResults[]?.status // "" | test("^(Failed|Canceled)$")) or
-       (.objects[]?.replicationInfo?.replicationTargetResults[]?.status // "" | test("^(Failed|Canceled)$")) or
-       (.archivalInfo?.archivalTargetResults[]?.status // "" | test("^(Failed|Canceled)$")) or
-       (.replicationInfo?.replicationTargetResults[]?.status // "" | test("^(Failed|Canceled)$"))
+    def is_active: (. // "") | test("^(Running|Accepted|Canceling|Finalizing|OnHold|kRunning|kAccepted|kCanceling|kFinalizing|kOnHold)$");
+    def is_failed: (. // "") | test("^(Failed|Canceled|kFailure|kCanceled)$");
+    def is_ok: (. // "") | test("^(Succeeded|SucceededWithWarning|kSuccess|kWarning)$");
+    def run_is_active:
+      (.status | is_active) or
+      (.localBackupInfo?.status | is_active) or
+      ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
+      ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active)) or
+      ((.objects // []) | any(
+        (.localSnapshotInfo?.snapshotInfo?.status | is_active) or
+        ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
+        ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active))
+      ));
+    if run_is_active
+    then empty
+    elif (.status | is_failed) or (.localBackupInfo?.status | is_failed)
+    then "FAILED"
+    elif (
+      ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_failed)) or
+      ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_failed)) or
+      ((.objects // []) | any(
+        (.localSnapshotInfo?.snapshotInfo?.status | is_failed) or
+        ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_failed)) or
+        ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_failed))
+      ))
+    ) and (
+      (((.localBackupInfo?.status | is_ok) and ((.localBackupInfo?.snapshotInfo?.snapshotId // "") != "")) | not) and
+      (((.archivalInfo?.archivalTargetResults // []) | any(.status | is_ok)) | not) and
+      (((.replicationInfo?.replicationTargetResults // []) | any(.status | is_ok)) | not) and
+      (((.objects // []) | any(
+        (.localSnapshotInfo?.snapshotInfo?.status | is_ok) or
+        ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_ok)) or
+        ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_ok))
+      )) | not)
+    )
     then "FAILED"
     else empty
     end
@@ -165,6 +208,7 @@ get_run_status() {
   # Get the status of the latest run for logging
   echo "$body" | jq -r '
     .runs[0]?.localBackupInfo?.status
+    // .runs[0]?.status
     // .runs[0]?.archivalInfo?.archivalTargetResults[0]?.status
     // .runs[0]?.objects[0]?.localSnapshotInfo?.snapshotInfo?.status
     // .runs[0]?.objects[0]?.archivalInfo?.archivalTargetResults[0]?.status

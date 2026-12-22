@@ -6,6 +6,7 @@ output "brs_instance_url" {
 output "brs_tenant_id" {
   value       = module.backup_recovery.brs_tenant_id
   description = "Tenant ID of the Backup and Recovery instance."
+  sensitive   = true
 }
 
 output "brs_instance_guid" {

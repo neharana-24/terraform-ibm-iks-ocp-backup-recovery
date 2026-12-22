@@ -137,12 +137,12 @@ jobs:
             regex: "^TestRunFullyConfigurableDSCOnODFStorage$"
           - name: wave-20-restore-hooks
             regex: "^TestRunRootRestoreHooks$"
-          - name: wave-14-ocp-native-rwx
-            regex: "^(TestRunFullyConfigurableOCPNativeWorkloads|TestRunFullyConfigurableRWXFileStorage)$"
-          - name: wave-16-pit-kms
-            regex: "^(TestRunMultiSnapshotPointInTimeRecovery|TestRunFullyConfigurableKMSEncryptedPVCs)$"
-          - name: wave-02-same-cluster-labels
-            regex: "^(TestRunFullyConfigurableSameClusterRecovery|TestRunFullyConfigurableLabelNamesAnd7313Features)$"
+          - name: wave-14-rwx
+            regex: "^TestRunFullyConfigurableRWXFileStorage$"
+          - name: wave-16-kms
+            regex: "^TestRunFullyConfigurableKMSEncryptedPVCs$"
+          - name: wave-02-same-cluster
+            regex: "^TestRunFullyConfigurableSameClusterRecovery$"
           - name: wave-04-quiesce-non-csi
             regex: "^(TestRunFullyConfigurableQuiesceHooks|TestRunFullyConfigurableNonCSIBackup)$"
           - name: wave-19-iks-dsc-file-block

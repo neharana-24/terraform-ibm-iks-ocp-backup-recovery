@@ -634,6 +634,219 @@ unset IBMCLOUD_API_KEY
 assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID exits 0" "0" "$rc"
 assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID returns newer snapshot_id" "snap-new-002" "$(echo "$wait_out" | jq -r '.snapshot_id')"
 assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID polled twice" "2" "$(cat "$IGNORE_POLL_FILE")"
+
+# 8f. Running auto-protect run with one failed object does NOT abort mid-run;
+#     succeeds once the run completes SucceededWithWarning with a valid snapshot
+PARTIAL_POLL_FILE="$MOCK_DIR/partial_poll_count"
+echo "0" > "$PARTIAL_POLL_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    c=\$(cat "$PARTIAL_POLL_FILE")
+    c=\$((c + 1))
+    echo "\$c" > "$PARTIAL_POLL_FILE"
+    if [[ "\$c" -eq 1 ]]; then
+      printf '{"runs":[{"id":"run-partial","localBackupInfo":{"status":"Running"},"objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Failed"}]}}]}]}\n200'
+    else
+      printf '{"runs":[{"id":"run-partial","localBackupInfo":{"status":"SucceededWithWarning"},"objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Failed"}]}},{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-ap-partial-004"}]}}]}]}\n200'
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run partial running object failure exits 0" "0" "$rc"
+assert_eq "wait_for_backup_run partial running object failure snapshot_id" "snap-ap-partial-004" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+assert_eq "wait_for_backup_run partial running object failure polled twice" "2" "$(cat "$PARTIAL_POLL_FILE")"
+
+# 8g. Terminal Failed run exits 1
+cat > "$MOCK_DIR/curl" << 'EOF'
+#!/usr/bin/env bash
+url=""
+for arg in "$@"; do
+  if [[ "$arg" == http* ]]; then
+    url="$arg"
+  fi
+done
+case "$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    printf '{"runs":[{"id":"run-failed","localBackupInfo":{"status":"Failed"}}]}\n200' ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run terminal Failed exits 1" "1" "$rc"
+
+# 8h. Active Running auto-protect run with one Succeeded object and one Running
+#     object does NOT return the unrelated snapshot mid-run; waits for completion
+ACTIVE_SNAP_POLL_FILE="$MOCK_DIR/active_snap_poll_count"
+echo "0" > "$ACTIVE_SNAP_POLL_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    c=\$(cat "$ACTIVE_SNAP_POLL_FILE")
+    c=\$((c + 1))
+    echo "\$c" > "$ACTIVE_SNAP_POLL_FILE"
+    if [[ "\$c" -eq 1 ]]; then
+      printf '{"runs":[{"id":"run-active","localBackupInfo":{"status":"Running"},"objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-unrelated-001"}]}},{"archivalInfo":{"archivalTargetResults":[{"status":"Running"}]}}]}]}\n200'
+    else
+      printf '{"runs":[{"id":"run-active","localBackupInfo":{"status":"Succeeded"},"objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-unrelated-001"}]}},{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-target-002"}]}}]}]}\n200'
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run waits for active run with partial succeeded object" "0" "$rc"
+assert_eq "wait_for_backup_run active run polled twice before returning" "2" "$(cat "$ACTIVE_SNAP_POLL_FILE")"
+
+# 8i. CloudArchiveDirect failure (localBackupInfo=Succeeded without snapshotId,
+#     all archival targets Failed) fails fast with exit 1
+cat > "$MOCK_DIR/curl" << 'EOF'
+#!/usr/bin/env bash
+url=""
+for arg in "$@"; do
+  if [[ "$arg" == http* ]]; then
+    url="$arg"
+  fi
+done
+case "$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    printf '{"runs":[{"id":"run-cad-fail","localBackupInfo":{"status":"Succeeded"},"archivalInfo":{"archivalTargetResults":[{"status":"Failed"}]},"objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Failed"}]}}]}]}\n200' ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run CloudArchiveDirect total archival failure exits 1" "1" "$rc"
+
+# 8j. OnHold run with one failed object does NOT abort mid-run; waits for completion
+ONHOLD_POLL_FILE="$MOCK_DIR/onhold_poll_count"
+echo "0" > "$ONHOLD_POLL_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    c=\$(cat "$ONHOLD_POLL_FILE")
+    c=\$((c + 1))
+    echo "\$c" > "$ONHOLD_POLL_FILE"
+    if [[ "\$c" -eq 1 ]]; then
+      printf '{"runs":[{"id":"run-onhold","localBackupInfo":{"status":"OnHold"},"objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Failed"}]}}]}]}\n200'
+    else
+      printf '{"runs":[{"id":"run-onhold","localBackupInfo":{"status":"SucceededWithWarning"},"objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Failed"}]}},{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-onhold-005"}]}}]}]}\n200'
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run OnHold run with failed object exits 0" "0" "$rc"
+assert_eq "wait_for_backup_run OnHold snapshot_id" "snap-onhold-005" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+assert_eq "wait_for_backup_run OnHold polled twice" "2" "$(cat "$ONHOLD_POLL_FILE")"
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 9. wait_for_recovery_completion.sh (composite recovery ID prefix stripping)
+###############################################################################
+echo "--- 9. wait_for_recovery_completion.sh ---"
+MOCK_DIR=$(mktemp -d)
+REC_URL_FILE="$MOCK_DIR/rec_url"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/v2/data-protect/recoveries/"*)
+    echo "\$url" > "$REC_URL_FILE"
+    printf '{"status":"Succeeded"}\n200' ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::rec-12345" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_recovery_completion composite ID exits 0" "0" "$rc"
+assert_eq "wait_for_recovery_completion strips tenant prefix" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com/v2/data-protect/recoveries/rec-12345" \
+  "$(cat "$REC_URL_FILE")"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################
