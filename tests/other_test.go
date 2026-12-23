@@ -289,7 +289,7 @@ spec:
 		},
 	}
 
-	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rec-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 			return fmt.Errorf("expected restored PVC rec-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
@@ -305,7 +305,7 @@ spec:
 			return fmt.Errorf("expected restored payload %q in %s, got %q (err=%v)", payloadValue, restoredNS, string(dataOut), err)
 		}
 		return nil
-	}
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -586,7 +586,7 @@ spec:
 		},
 	}
 
-	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		postOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", quiesceNS, "exec", "deployment/app-primary", "--", "cat", "/data/quiesce-post.txt").CombinedOutput() // #nosec G204
 		if err != nil || !strings.Contains(string(postOut), "post-hook-ran") {
 			return fmt.Errorf("expected post-snapshot hook marker in source %s, got %q (err=%v)", quiesceNS, string(postOut), err)
@@ -599,7 +599,7 @@ spec:
 			return fmt.Errorf("expected pre-snapshot hook marker in restored %s, got %q (err=%v)", restoredQuiesceNS, string(preOut), err)
 		}
 		return nil
-	}
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -2138,7 +2138,7 @@ spec:
 	}
 
 	// Verify restored OpenShift-native resources before Schematics destroys the stack.
-	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		// 1. Restored Pod reaches Ready (proves velero-plugin-for-openshift remapped SCC UID ranges).
 		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=ocp-web", "--timeout=300s").CombinedOutput(); err != nil { // #nosec G204
 			return fmt.Errorf("restored ocp-web pod did not become Ready in %s: %w (%s)", restoredNS, err, string(out))
@@ -2167,7 +2167,7 @@ spec:
 			return fmt.Errorf("expected restored Widget CR payload 'cov-23-preserved' in %s, got %q (err=%v)", restoredNS, string(crOut), err)
 		}
 		return nil
-	}
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -2354,7 +2354,7 @@ spec:
 		},
 	}
 
-	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		// 1. Verify restored PVC is Bound with ReadWriteMany access mode.
 		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
@@ -2374,7 +2374,7 @@ spec:
 			return fmt.Errorf("expected restored RWX marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
 		}
 		return nil
-	}
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -2896,7 +2896,7 @@ spec:
 		},
 	}
 
-	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 			return fmt.Errorf("expected restored KMS PVC kms-secret-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
@@ -2914,7 +2914,7 @@ spec:
 			return fmt.Errorf("expected restored KMS marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
 		}
 		return nil
-	}
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -3274,6 +3274,38 @@ func dumpNamespaceDiagnostics(t *testing.T, kubeconfig, ns string) {
 	}
 }
 
+// failOnHookErr wraps a testschematic PostApplyHook so returned errors actually
+// fail the Go test (ibmcloud-terratest-wrapper only logs PostApplyHook errors)
+// while still returning the error instead of aborting teardown via require.
+func failOnHookErr(t *testing.T, fn func(*testschematic.TestSchematicOptions) error) func(*testschematic.TestSchematicOptions) error {
+	t.Helper()
+	return func(o *testschematic.TestSchematicOptions) error {
+		err := fn(o)
+		assert.NoError(t, err, "PostApplyHook verification failed")
+		return err
+	}
+}
+
+// dumpDSCDiagnostics prints best-effort DSC pod/PVC/event/log and PV diagnostics
+// when a DSC storage E2E test fails before teardown.
+func dumpDSCDiagnostics(t *testing.T, kubeconfig, dscNS string) {
+	t.Helper()
+	cmds := [][]string{
+		{"-n", dscNS, "get", "pods,pvc,events,statefulset", "-o", "wide"},
+		{"-n", dscNS, "describe", "pvc"},
+		{"-n", dscNS, "describe", "pods"},
+		{"-n", dscNS, "logs", "pod/dsc-0", "--all-containers=true", "--tail=80", "--prefix=true"},
+		{"-n", dscNS, "logs", "pod/dsc-0", "--all-containers=true", "--previous", "--tail=80", "--prefix=true"},
+		{"get", "pv", "-o", "wide"},
+		{"-n", "kube-system", "get", "pods", "-l", "app=ibm-vpc-file-csi-node", "-o", "wide"},
+	}
+	for _, args := range cmds {
+		full := append([]string{"--kubeconfig", kubeconfig}, args...)
+		out, err := exec.Command("kubectl", full...).CombinedOutput() // #nosec G204
+		t.Logf("[dsc-diag] kubectl %s (err=%v):\n%s", strings.Join(args, " "), err, string(out))
+	}
+}
+
 // verifyDSCPVCAndPod verifies that the DSC PVC (primary-vol-dsc-0) is Bound on the
 // expected StorageClass and CSI driver, and that pod dsc-0 is Ready.
 func verifyDSCPVCAndPod(t *testing.T, kubeconfig, dscNS, expectedSC, expectedCSIDriver string) error {
@@ -3284,15 +3316,22 @@ func verifyDSCPVCAndPod(t *testing.T, kubeconfig, dscNS, expectedSC, expectedCSI
 		return fmt.Errorf("expected DSC PVC primary-vol-dsc-0 in %s to be Bound, got %q (err=%v)", dscNS, string(phaseOut), err)
 	}
 
-	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
-	if err != nil || strings.TrimSpace(string(scOut)) != expectedSC {
-		return fmt.Errorf("expected DSC PVC storageClassName %q in %s, got %q (err=%v)", expectedSC, dscNS, string(scOut), err)
-	}
-
 	pvNameOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.volumeName}").CombinedOutput() // #nosec G204
 	pvName := strings.TrimSpace(string(pvNameOut))
 	if err != nil || pvName == "" {
 		return fmt.Errorf("expected non-empty volumeName for primary-vol-dsc-0 in %s, got %q (err=%v)", dscNS, pvName, err)
+	}
+
+	// The DSC Helm chart sets legacy annotation volume.beta.kubernetes.io/storage-class
+	// instead of pvc.spec.storageClassName, so fall back to pv.spec.storageClassName.
+	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+	actualSC := strings.TrimSpace(string(scOut))
+	if err == nil && actualSC == "" {
+		scOut, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "pv", pvName, "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+		actualSC = strings.TrimSpace(string(scOut))
+	}
+	if err != nil || actualSC != expectedSC {
+		return fmt.Errorf("expected DSC PVC storageClassName %q in %s (PV %s), got %q (err=%v)", expectedSC, dscNS, pvName, actualSC, err)
 	}
 
 	driverOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "pv", pvName, "-o", "jsonpath={.spec.csi.driver}").CombinedOutput() // #nosec G204
@@ -3313,6 +3352,9 @@ func verifyDSCPVCAndPod(t *testing.T, kubeconfig, dscNS, expectedSC, expectedCSI
 // custom uid/gid=1000 VPC Regional File StorageClass and end-to-end backup &
 // same-cluster restore of a VPC File RWX workload (COV-32).
 func TestRunFullyConfigurableDSCOnVPCFileStorage(t *testing.T) {
+	if os.Getenv("RUN_ROKS_FILE_DSC") != "true" {
+		t.Skip("Skipping ROKS DSC on VPC File (COV-32): BRS DSC chart 7.3.13 init_pv.sh runs 'cp -a' which fails mid-copy on RHCOS SELinux + NFSv4 (vpc.file.csi.ibm.io), leaving primary-vol-dsc-0 in Init:CrashLoopBackOff. IKS DSC on VPC File is validated in TestRunFullyConfigurableIKSDSCFileAndBlock and ROKS VPC File workloads in TestRunFullyConfigurableRWXFileStorage. Set RUN_ROKS_FILE_DSC=true to force.")
+	}
 	t.Parallel()
 
 	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
@@ -3485,7 +3527,7 @@ spec:
 		},
 	}
 
-	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		if err := verifyDSCPVCAndPod(t, kubeconfig, "ibm-brs-data-source-connector", dscFileSC, "vpc.file.csi.ibm.io"); err != nil {
 			return err
 		}
@@ -3500,6 +3542,12 @@ spec:
 		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/file-app", "--", "cat", "/data/marker.txt").CombinedOutput() // #nosec G204
 		if err != nil || !strings.Contains(string(dataOut), markerValue) {
 			return fmt.Errorf("expected restored marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
+		}
+		return nil
+	})
+	options.PreDestroyHook = func(_ *testschematic.TestSchematicOptions) error {
+		if t.Failed() {
+			dumpDSCDiagnostics(t, kubeconfig, "ibm-brs-data-source-connector")
 		}
 		return nil
 	}
@@ -3710,7 +3758,7 @@ spec:
 		},
 	}
 
-	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		if err := verifyDSCPVCAndPod(t, kubeconfig, "ibm-brs-data-source-connector", odfRBDSC, "openshift-storage.rbd.csi.ceph.com"); err != nil {
 			return err
 		}
@@ -3752,6 +3800,12 @@ spec:
 		cephfsOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/odf-cephfs-app", "--", "cat", "/shared/cephfs.txt").CombinedOutput() // #nosec G204
 		if err != nil || !strings.Contains(string(cephfsOut), cephfsMarker) {
 			return fmt.Errorf("expected restored CephFS marker %q in %s, got %q (err=%v)", cephfsMarker, restoredNS, string(cephfsOut), err)
+		}
+		return nil
+	})
+	options.PreDestroyHook = func(_ *testschematic.TestSchematicOptions) error {
+		if t.Failed() {
+			dumpDSCDiagnostics(t, kubeconfig, "ibm-brs-data-source-connector")
 		}
 		return nil
 	}
@@ -3993,7 +4047,7 @@ spec:
 		},
 	}
 
-	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		if err := verifyDSCPVCAndPod(t, kubeconfig, "ibm-brs-data-source-connector", dscFileSC, "vpc.file.csi.ibm.io"); err != nil {
 			return err
 		}
@@ -4015,6 +4069,12 @@ spec:
 		fileOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/iks-file-app", "--", "cat", "/shared/file.txt").CombinedOutput() // #nosec G204
 		if err != nil || !strings.Contains(string(fileOut), fileMarker) {
 			return fmt.Errorf("expected restored file marker %q in %s, got %q (err=%v)", fileMarker, restoredNS, string(fileOut), err)
+		}
+		return nil
+	})
+	options.PreDestroyHook = func(_ *testschematic.TestSchematicOptions) error {
+		if t.Failed() {
+			dumpDSCDiagnostics(t, kubeconfig, "ibm-brs-data-source-connector")
 		}
 		return nil
 	}

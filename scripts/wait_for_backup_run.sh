@@ -120,6 +120,14 @@ latest_snapshot_id() {
       .runs[]? |
       select(run_is_active | not) |
       (
+        # Prioritize user/workload namespaces over system namespaces (e.g. AutoProtectK8s
+        # lists openshift-* / kube-* alongside workload namespaces).
+        (.objects[]? | select((.object?.name // "") != "" and ((.object?.name // "") | test("^(kube-|openshift-|ibm-|calico-|default$)") | not)) | (
+          (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
+          (.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
+          (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
+        )),
+
         # Object-level archival snapshots (most common for Kubernetes)
         (.objects[]?.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
 

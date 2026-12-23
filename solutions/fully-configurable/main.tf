@@ -683,7 +683,7 @@ resource "terraform_data" "wait_for_backup" {
   }
 
   provisioner "local-exec" {
-    command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' \"$BRS_PG_ID\" '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /dev/null"
+    command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' \"$BRS_PG_ID\" '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /tmp/backup_run_out_${self.id}.json"
     interpreter = ["/bin/bash", "-c"]
     environment = {
       IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
@@ -691,6 +691,22 @@ resource "terraform_data" "wait_for_backup" {
       BRS_SOURCE_ID    = self.input.source_id
     }
   }
+}
+
+# Read wait_for_backup_run.sh JSON output ({snapshot_id, run_id, protection_group_id})
+# into Terraform state using the same file() handoff pattern as recovery_id.
+resource "terraform_data" "backup_run_result" {
+  count = local.is_full_recovery ? 1 : 0
+
+  triggers_replace = [terraform_data.wait_for_backup[0].id]
+
+  input = try(jsondecode(file("/tmp/backup_run_out_${terraform_data.wait_for_backup[0].id}.json")), {})
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+
+  depends_on = [terraform_data.wait_for_backup]
 }
 
 # Give BRS time to index the snapshot after the backup run completes.
@@ -758,12 +774,20 @@ locals {
     local.snapshot_namespace_object_id,
     local.snapshot_cluster_object_id
   ), null)
+
+  # Plan-time-static flag: true only when the recovery PG specifies an explicit
+  # object ID or name. Must NOT reference protection_sources (known after apply).
+  has_explicit_snapshot_object = local.recovery_pg_first_object_id != null || local.recovery_pg_first_object_name != null
 }
 
-# Snapshots of the cluster object taken by the backup run that wait_for_backup
-# polled. Read from BRS, so the snapshot ID lives in Terraform state.
+# Snapshots of the explicitly configured object taken by the backup run that
+# wait_for_backup polled. Skipped for Auto-Protect (no explicit object) where
+# BRS indexes snapshots on individual namespaces rather than the cluster node;
+# those runs read snapshot_id / protection_group_id from backup_run_result.
+# No postcondition here: postconditions re-evaluate during refresh/destroy and
+# would block teardown if snapshots are empty or already deleted.
 data "ibm_backup_recovery_object_snapshots" "latest" {
-  count = local.is_full_recovery ? 1 : 0
+  count = local.is_full_recovery && local.has_explicit_snapshot_object ? 1 : 0
 
   object_id       = local.snapshot_object_id
   x_ibm_tenant_id = module.protect_cluster.brs_tenant_id
@@ -771,18 +795,14 @@ data "ibm_backup_recovery_object_snapshots" "latest" {
   region          = local.region
 
   depends_on = [time_sleep.wait_for_snapshot_visibility]
-
-  lifecycle {
-    postcondition {
-      condition     = length(coalesce(self.snapshots, [])) > 0
-      error_message = "No snapshot found for object ${coalesce(local.snapshot_object_id, "unknown")} after the backup run. Increase the wait or check BRS."
-    }
-  }
 }
 
 locals {
   snapshot_data = local.is_full_recovery ? {
-    snapshot_id = data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].id
+    snapshot_id = try(coalesce(
+      try(data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].id, ""),
+      try(tostring(terraform_data.backup_run_result[0].output.snapshot_id), "")
+    ), "")
   } : null
 }
 
@@ -832,8 +852,11 @@ resource "terraform_data" "recovery_trigger" {
     api_key       = sensitive(var.ibmcloud_api_key)
     # When enable_auto_protect = true with no explicit protection_groups, local.recovery_pg_id is ""
     # because BRS creates AutoProtectK8s-* asynchronously. Fall back to the protection_group_id
-    # recorded on the latest snapshot (stripping any "<tenant>::" prefix).
-    pg_id             = local.recovery_pg_id != "" ? local.recovery_pg_id : try(reverse(split("::", data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].protection_group_id))[0], "")
+    # recorded on the latest snapshot or backup_run_result (stripping any "<tenant>::" prefix).
+    pg_id = local.recovery_pg_id != "" ? local.recovery_pg_id : try(coalesce(
+      try(reverse(split("::", data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].protection_group_id))[0], ""),
+      try(reverse(split("::", tostring(terraform_data.backup_run_result[0].output.protection_group_id)))[0], "")
+    ), "")
     namespace_prefix  = var.recovery_namespace_prefix
     target_source_id  = var.recovery_type == "cross-cluster" ? tostring(tonumber(split("::", module.target_cluster_registration[0].source_registration_id)[1])) : ""
     binaries_path     = "/tmp"
@@ -869,6 +892,8 @@ resource "terraform_data" "recovery_trigger" {
 
   depends_on = [
     data.ibm_backup_recovery_object_snapshots.latest,
+    terraform_data.backup_run_result,
+    time_sleep.wait_for_snapshot_visibility,
     terraform_data.wait_for_backup,
     module.target_cluster_registration,
     time_sleep.wait_for_target_registration,

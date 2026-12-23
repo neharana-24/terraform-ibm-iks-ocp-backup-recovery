@@ -996,3 +996,29 @@ run "full_backup_recovery_explicit_namespace_pg_snapshot_lookup" {
     error_message = "Expected data.ibm_backup_recovery_object_snapshots.latest to be planned for full_backup_recovery."
   }
 }
+
+run "full_backup_recovery_auto_protect_uses_backup_run_result" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    recovery_type       = "same-cluster"
+    enable_auto_protect = true
+    protection_groups   = []
+  }
+
+  assert {
+    condition     = local.has_explicit_snapshot_object == false
+    error_message = "Expected local.has_explicit_snapshot_object to be false when Auto-Protect has no explicit protection_groups."
+  }
+
+  assert {
+    condition     = length(data.ibm_backup_recovery_object_snapshots.latest) == 0
+    error_message = "Expected data.ibm_backup_recovery_object_snapshots.latest to be skipped for Auto-Protect full_backup_recovery."
+  }
+
+  assert {
+    condition     = length(terraform_data.backup_run_result) == 1
+    error_message = "Expected terraform_data.backup_run_result to be planned for Auto-Protect full_backup_recovery."
+  }
+}

@@ -38,26 +38,27 @@ module "brs_instance" {
 }
 
 module "backup_recovery" {
-  source                    = "../../.."
-  ibmcloud_api_key          = var.ibmcloud_api_key # pragma: allowlist secret
-  cluster_id                = var.cluster_id
-  cluster_crn               = var.cluster_crn
-  cluster_resource_group_id = var.cluster_resource_group_id
-  kube_type                 = "openshift"
-  add_cluster_tags          = false
-  connection_env_type       = "kRoksVpc"
-  brs_endpoint_type         = "public"
-  brs_tenant_id             = module.brs_instance.tenant_id
-  brs_connection_id         = module.brs_instance.connection_id
-  brs_registration_token    = module.brs_instance.registration_token
-  brs_instance_guid         = module.brs_instance.brs_instance_guid
-  brs_instance_crn          = module.brs_instance.brs_instance_crn
-  brs_instance_public_url   = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
-  brs_instance_private_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
-  resolved_policy_ids       = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata    = module.brs_instance.brs_connector_metadata
-  enable_auto_protect       = false
-  deployment_mode           = length(var.recoveries) > 0 ? "full_backup_recovery" : "backup_only"
+  source                       = "../../.."
+  ibmcloud_api_key             = var.ibmcloud_api_key # pragma: allowlist secret
+  cluster_id                   = var.cluster_id
+  cluster_crn                  = var.cluster_crn
+  cluster_resource_group_id    = var.cluster_resource_group_id
+  kube_type                    = "openshift"
+  add_cluster_tags             = false
+  use_private_cluster_endpoint = true
+  connection_env_type          = "kRoksVpc"
+  brs_endpoint_type            = "public"
+  brs_tenant_id                = module.brs_instance.tenant_id
+  brs_connection_id            = module.brs_instance.connection_id
+  brs_registration_token       = module.brs_instance.registration_token
+  brs_instance_guid            = module.brs_instance.brs_instance_guid
+  brs_instance_crn             = module.brs_instance.brs_instance_crn
+  brs_instance_public_url      = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
+  brs_instance_private_url     = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
+  resolved_policy_ids          = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata       = module.brs_instance.brs_connector_metadata
+  enable_auto_protect          = false
+  deployment_mode              = length(var.recoveries) > 0 ? "full_backup_recovery" : "backup_only"
   protection_groups = [
     {
       name                  = "${var.prefix}-rh-pg"
