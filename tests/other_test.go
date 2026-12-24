@@ -1149,8 +1149,8 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 
 // TestRunFullyConfigurableAdvancedPolicies exercises advanced DA var.policies
 // features: WORM DataLock (Administrative mode with short retention for clean
-// teardown), week_schedule, extended_retention, blackout_window, run_timeouts,
-// and mixing create_new_policy = true with create_new_policy = false (COV-18).
+// teardown), week_schedule, blackout_window, run_timeouts, and mixing
+// create_new_policy = true with create_new_policy = false (COV-18).
 func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 	t.Parallel()
 
@@ -1201,24 +1201,9 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 							"duration": 1,
 						},
 					},
-					"extended_retention": []map[string]interface{}{
-						{
-							"schedule": map[string]interface{}{
-								"unit":      "Weeks",
-								"frequency": 1,
-							},
-							"retention": map[string]interface{}{
-								"duration": 7,
-								"unit":     "Days",
-								"data_lock_config": map[string]interface{}{
-									"mode":     "Administrative",
-									"unit":     "Days",
-									"duration": 1,
-								},
-							},
-							"run_type": "Full",
-						},
-					},
+					// extended_retention is intentionally omitted: the BRS API requires a
+					// full backup schedule for run_type "Full" (the only allowed value),
+					// and the policies variable has no way to set one.
 					"blackout_window": []map[string]interface{}{
 						{
 							"day": "Sunday",
