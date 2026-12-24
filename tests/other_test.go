@@ -2,6 +2,7 @@
 package test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1517,9 +1518,12 @@ func fetchClusterKubeconfig(t *testing.T, clusterID string) string {
 	tmpDir := t.TempDir()
 	outPath := filepath.Join(tmpDir, "kubeconfig.yml")
 	cmd := exec.Command("ibmcloud", "ks", "cluster", "config", "--cluster", clusterID, "--admin", "--output", "yaml") // #nosec G204
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "Failed to fetch kubeconfig for cluster %s: %s", clusterID, string(out))
-	require.NoError(t, os.WriteFile(outPath, out, 0o600), "Failed to write kubeconfig")
+	// Keep stderr out of the kubeconfig: CLI warnings would make the YAML invalid.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	require.NoError(t, err, "Failed to fetch kubeconfig for cluster %s: %s%s", clusterID, stdout.String(), stderr.String())
+	require.NoError(t, os.WriteFile(outPath, stdout.Bytes(), 0o600), "Failed to write kubeconfig")
 	return outPath
 }
 
