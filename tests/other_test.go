@@ -1052,7 +1052,7 @@ func TestRunFullyConfigurableHeterogeneousROKSToIKS(t *testing.T) {
 	vars = append(vars,
 		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "cross-cluster", DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "auto_protect_policy_name", Value: "Basic", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "auto_protect_policy_name", Value: fmt.Sprintf("%s-test-policy", srcPrefix), DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-het-", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "target_cluster_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id"), DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "target_cluster_resource_group_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id"), DataType: "string"},
