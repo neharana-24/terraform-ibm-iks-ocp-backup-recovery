@@ -4312,7 +4312,9 @@ spec:
 		{path: "/data/pre-restore-hook.txt", want: preHookMarker},
 		{path: "/data/post-restore-hook.txt", want: postHookMarker},
 	} {
-		gotBytes, readErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/hook-app", "--", "cat", check.path).CombinedOutput() // #nosec G204
+		// -c app: the restored pod also has the pre-hook-init container, so without it kubectl
+		// prints a "Defaulted container" line on stderr that CombinedOutput mixes into the file contents.
+		gotBytes, readErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/hook-app", "-c", "app", "--", "cat", check.path).CombinedOutput() // #nosec G204
 		require.NoError(t, readErr, "Failed reading %s in restored pod (%s): %s", check.path, restoredNS, string(gotBytes))
 		assert.Equal(t, check.want, strings.TrimSpace(string(gotBytes)), "Unexpected content in %s", check.path)
 	}
