@@ -1216,7 +1216,7 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 									"duration": 1,
 								},
 							},
-							"run_type": "Regular",
+							"run_type": "Full",
 						},
 					},
 					"blackout_window": []map[string]interface{}{
